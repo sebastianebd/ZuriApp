@@ -1,4 +1,4 @@
-name: CI
+name: CI/CD
 
 on:
   push:
@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main, stage]
 
+concurrency:
+  group: cicd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-server:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       redis:
         image: redis
@@ -20,9 +24,9 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v5
       - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v5
         with:
           node-version: "20"
           cache: "npm"
@@ -39,11 +43,11 @@ jobs:
           CI: true
 
   test-client:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v5
       - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v5
         with:
           node-version: "20"
           cache: "npm"
@@ -60,7 +64,7 @@ jobs:
           CI: true
 
   e2e-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       redis:
         image: redis
@@ -73,7 +77,7 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v5
 
       - name: Start MongoDB
         uses: supercharge/mongodb-github-action@1.11.0
@@ -82,7 +86,7 @@ jobs:
           mongodb-replica-set: rs0
 
       - name: Use Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v5
         with:
           node-version: "20"
           cache: "npm"
@@ -183,3 +187,53 @@ jobs:
           name: test-results
           path: client/test-results/
           retention-days: 7
+
+  deploy-stage:
+    name: Deploy Stage (Dokploy)
+    runs-on: ubuntu-24.04
+    needs: [test-server, test-client, e2e-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/stage'
+    steps:
+      - name: Trigger Dokploy Stage deployments (backend + frontend)
+        env:
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          BACKEND_ID: ${{ secrets.DOKPLOY_APP_ID_BACKEND_STAGE }}
+          FRONTEND_ID: ${{ secrets.DOKPLOY_APP_ID_FRONTEND_STAGE }}
+        run: |
+          if [ -z "$DOKPLOY_URL" ] || [ -z "$DOKPLOY_API_KEY" ] || [ -z "$BACKEND_ID" ] || [ -z "$FRONTEND_ID" ]; then
+            echo "Faltan secrets: DOKPLOY_URL, DOKPLOY_API_KEY, DOKPLOY_APP_ID_BACKEND_STAGE o DOKPLOY_APP_ID_FRONTEND_STAGE"
+            exit 1
+          fi
+          for APP_ID in "$BACKEND_ID" "$FRONTEND_ID"; do
+            curl --fail-with-body -sS -X POST "${DOKPLOY_URL%/}/api/application.deploy" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -H "x-api-key: ${DOKPLOY_API_KEY}" \
+              -d "{\"applicationId\":\"${APP_ID}\"}"
+          done
+
+  deploy-prod:
+    name: Deploy Production (Dokploy)
+    runs-on: ubuntu-24.04
+    needs: [test-server, test-client, e2e-tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Trigger Dokploy Production deployments (backend + frontend)
+        env:
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          BACKEND_ID: ${{ secrets.DOKPLOY_APP_ID_BACKEND_PROD }}
+          FRONTEND_ID: ${{ secrets.DOKPLOY_APP_ID_FRONTEND_PROD }}
+        run: |
+          if [ -z "$DOKPLOY_URL" ] || [ -z "$DOKPLOY_API_KEY" ] || [ -z "$BACKEND_ID" ] || [ -z "$FRONTEND_ID" ]; then
+            echo "Faltan secrets: DOKPLOY_URL, DOKPLOY_API_KEY, DOKPLOY_APP_ID_BACKEND_PROD o DOKPLOY_APP_ID_FRONTEND_PROD"
+            exit 1
+          fi
+          for APP_ID in "$BACKEND_ID" "$FRONTEND_ID"; do
+            curl --fail-with-body -sS -X POST "${DOKPLOY_URL%/}/api/application.deploy" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -H "x-api-key: ${DOKPLOY_API_KEY}" \
+              -d "{\"applicationId\":\"${APP_ID}\"}"
+          done
