@@ -16,11 +16,13 @@ import {
   updatePreferencesHandler,
 } from '../../controllers/pwa-shifts.controller';
 import { validateSchema } from '../../middleware/validate.middleware';
+import { validateObjectId } from '../../middleware/validate-object-id.middleware';
 import { requestOtpSchema, verifyOtpSchema } from '../../schemas/pwa-auth.schema';
 import {
   confirmShiftSchema,
   reportUnavailableSchema,
   updatePreferencesSchema,
+  portalMonthYearQuerySchema,
 } from '../../schemas/portal-shift.schema';
 import portalAuthMiddleware from '../../middleware/portal-auth.middleware';
 import { authLimiter } from '../../config/limiter.config';
@@ -41,24 +43,26 @@ router.post('/auth/logout', portalAuthMiddleware, logoutHandler);
 
 // Turnos, Home y Confirmaciones
 router.get('/home', portalAuthMiddleware, getHomeSummaryHandler);
-router.get('/shifts', portalAuthMiddleware, getShiftsHandler);
+router.get('/shifts', portalAuthMiddleware, validateSchema(portalMonthYearQuerySchema), getShiftsHandler);
 router.post(
   '/shifts/:id/confirm',
   portalAuthMiddleware,
+  validateObjectId(),
   validateSchema(confirmShiftSchema),
   confirmShiftHandler
 );
 router.post(
   '/shifts/:id/unavailable',
   portalAuthMiddleware,
+  validateObjectId(),
   validateSchema(reportUnavailableSchema),
   reportUnavailableHandler
 );
 
 // Reportes PDF (Anti-IDOR)
-router.get('/reports/advance', portalAuthMiddleware, getAdvanceReportHandler);
-router.get('/reports/cartola', portalAuthMiddleware, getCartolaReportHandler);
-router.get('/replacements/:id/voucher', portalAuthMiddleware, getReplacementVoucherHandler);
+router.get('/reports/advance', portalAuthMiddleware, validateSchema(portalMonthYearQuerySchema), getAdvanceReportHandler);
+router.get('/reports/cartola', portalAuthMiddleware, validateSchema(portalMonthYearQuerySchema), getCartolaReportHandler);
+router.get('/replacements/:id/voucher', portalAuthMiddleware, validateObjectId(), getReplacementVoucherHandler);
 
 // Preferencias de perfil
 router.patch(

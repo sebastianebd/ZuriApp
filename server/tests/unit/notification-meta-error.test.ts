@@ -23,15 +23,54 @@ vi.mock('../../models/staff.model', () => ({
   },
 }));
 
-vi.mock('../../config/redis.config', () => ({
-  get: vi.fn(),
-  set: vi.fn(),
-  del: vi.fn(),
+const { redisStore } = vi.hoisted(() => ({
+  redisStore: new Map<string, string>(),
 }));
+
+vi.mock('../../config/redis.config', () => {
+  const get = vi.fn(async (key: string) => redisStore.get(key) ?? null);
+  const set = vi.fn(async (key: string, value: unknown) => {
+    redisStore.set(key, typeof value === 'string' ? value : JSON.stringify(value));
+  });
+  const del = vi.fn(async (key: string) => {
+    redisStore.delete(key);
+  });
+  const delPattern = vi.fn(async () => {});
+  const incrWithTtl = vi.fn(async (key: string, _ttlSeconds: number) => {
+    const next = Number(redisStore.get(key) ?? '0') + 1;
+    redisStore.set(key, String(next));
+    return next;
+  });
+  const consumeOtpIfMatch = vi.fn(async (key: string, expectedOtp: string) => {
+    const current = await get(key);
+    if (current === expectedOtp || current === JSON.stringify(expectedOtp)) {
+      await del(key);
+      return true;
+    }
+    return false;
+  });
+
+  return {
+    default: {
+      quit: vi.fn(),
+      on: vi.fn(),
+      get,
+      set,
+      del,
+    },
+    get,
+    set,
+    del,
+    delPattern,
+    incrWithTtl,
+    consumeOtpIfMatch,
+  };
+});
 
 describe('Notification Service & PWA OTP - Manejo de Errores Meta API (TDD RED)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    redisStore.clear();
     process.env.ALLOW_REAL_EXTERNAL_APIS = 'true';
     process.env.WHATSAPP_TOKEN = '  EAAG_MOCK_TOKEN_WITH_SPACES  \r\n';
     process.env.WHATSAPP_PHONE_ID = '  944309542097074  \n';

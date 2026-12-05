@@ -17,13 +17,7 @@ export const requestOtpHandler = async (
     const { rut } = req.body;
     const result = await PwaAuthService.requestOtp(rut);
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({
-        success: false,
-        message: error.message,
-      });
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -51,13 +45,7 @@ export const verifyOtpHandler = async (
       },
       user: profile,
     });
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({
-        success: false,
-        message: error.message,
-      });
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -80,13 +68,7 @@ export const getMeHandler = async (
       },
       user: profile,
     });
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({
-        success: false,
-        message: error.message,
-      });
-    }
+  } catch (error) {
     next(error);
   }
 };

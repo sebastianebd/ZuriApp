@@ -41,6 +41,45 @@ export const del = async (key: string) => {
   await redis.del(key);
 };
 
+// Incremento atómico con TTL fijo en la primera escritura
+export const incrWithTtl = async (
+  key: string,
+  ttlSeconds: number,
+): Promise<number> => {
+  const lua = `
+    local current = redis.call("INCR", KEYS[1])
+    if current == 1 then
+      redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+    end
+    return current
+  `;
+  const result = await redis.eval(lua, 1, key, ttlSeconds);
+  return Number(result);
+};
+
+// Consumo atómico de OTP (compara y elimina en una sola operación Lua, evitando TOCTOU)
+export const consumeOtpIfMatch = async (
+  key: string,
+  expectedOtp: string,
+): Promise<boolean> => {
+  const lua = `
+    local current = redis.call("GET", KEYS[1])
+    if current == ARGV[1] or current == ARGV[2] then
+      redis.call("DEL", KEYS[1])
+      return 1
+    end
+    return 0
+  `;
+  const result = await redis.eval(
+    lua,
+    1,
+    key,
+    expectedOtp,
+    JSON.stringify(expectedOtp),
+  );
+  return Number(result) === 1;
+};
+
 // Invalidación por Patrón (Wildcard)
 // Utiliza SCAN en lugar de KEYS para evitar bloquear el hilo principal de Redis
 // en bases de datos con gran volumen de claves.

@@ -27,7 +27,7 @@ export const createRole = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in createRole: ${error.message}`);
     const statusCode = error.statusCode || error.status || 400;
-    res.status(statusCode).json({ success: false, message: error.message, error: error.message });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al crear rol" });
   }
 };
 
@@ -46,7 +46,7 @@ export const updateRole = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in updateRole: ${error.message}`);
     const statusCode = error.statusCode || error.status || 400;
-    res.status(statusCode).json({ success: false, message: error.message, error: error.message });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al actualizar rol" });
   }
 };
 
@@ -59,6 +59,6 @@ export const deleteRole = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in deleteRole: ${error.message}`);
     const statusCode = error.statusCode || error.status || 400;
-    res.status(statusCode).json({ success: false, message: error.message, error: error.message });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al eliminar rol" });
   }
 };

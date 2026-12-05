@@ -54,9 +54,10 @@ vi.mock('../../models/alert.model', () => {
   };
 });
 
-vi.mock('../../models/replacement.model', () => {
+vi.mock('../../models/replacement.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/replacement.model')>();
   return {
-    REPLACEMENT_AUDIT_FIELDS: [],
+    ...actual,
     default: {
       find: vi.fn(),
       findById: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock('../../models/turn-assignment.model', () => {
 
 vi.mock('../../models/service.model', () => {
   return {
+    SERVICE_AUDIT_FIELDS: [],
     default: {
       find: vi.fn(),
       findById: vi.fn(),
@@ -389,6 +391,42 @@ describe('PWA Shifts & Reports Controller - Integration', () => {
         }),
         { new: true }
       );
+    });
+  });
+
+  describe('Validación ObjectId y Query month/year (F-13, F-22)', () => {
+    it('POST /api/pwa/shifts/invalid-id/confirm responde 400', async () => {
+      const response = await request(app)
+        .post('/api/pwa/shifts/invalid-id/confirm')
+        .set('Cookie', [validCookie])
+        .send({
+          assignmentModel: 'Replacement',
+          date: '2026-09-25',
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+    });
+
+    it('GET /api/pwa/replacements/invalid-id/voucher responde 400', async () => {
+      const response = await request(app)
+        .get('/api/pwa/replacements/invalid-id/voucher')
+        .set('Cookie', [validCookie]);
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+    });
+
+    it('GET /api/pwa/shifts con month=13 o year=1990 responde 400', async () => {
+      const badMonth = await request(app)
+        .get('/api/pwa/shifts?month=13&year=2026')
+        .set('Cookie', [validCookie]);
+      expect(badMonth.status).toBe(400);
+
+      const badYear = await request(app)
+        .get('/api/pwa/shifts?month=9&year=1990')
+        .set('Cookie', [validCookie]);
+      expect(badYear.status).toBe(400);
     });
   });
 });

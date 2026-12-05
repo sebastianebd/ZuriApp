@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PwaShiftsService } from '../../services/pwa-shifts.service';
 import TurnAssignment from '../../models/turn-assignment.model';
-import Replacement from '../../models/replacement.model';
+import Replacement, { EXCLUDED_REPLACEMENT_STATUSES, REPLACEMENT_STATUS } from '../../models/replacement.model';
 import ShiftConfirmation from '../../models/shift-confirmation.model';
 import Period from '../../models/period.model';
 
@@ -17,12 +17,15 @@ vi.mock('../../models/turn-assignment.model', () => ({
   },
 }));
 
-vi.mock('../../models/replacement.model', () => ({
-  default: {
-    find: vi.fn(),
-  },
-  REPLACEMENT_AUDIT_FIELDS: [],
-}));
+vi.mock('../../models/replacement.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/replacement.model')>();
+  return {
+    ...actual,
+    default: {
+      find: vi.fn(),
+    },
+  };
+});
 
 import Staff from '../../models/staff.model';
 
@@ -494,6 +497,67 @@ describe('PwaShiftsService - Turnos Reales vs Sin Proyección Sintética Falsa (
       expect(result.shifts[day - 1].sigla).toBe('');
       expect(result.shifts[day - 1].isWorkDay).toBe(false);
       expect(result.shifts[day - 1].isReplacement).toBe(false);
+    }
+  });
+
+  it('mapea status FINALIZADO (mayúscula) a Finalizado y excluye EXCLUDED_REPLACEMENT_STATUSES en Replacement.find', async () => {
+    (TurnAssignment.find as any).mockReturnValue({
+      populate: vi.fn().mockResolvedValue([]),
+    });
+
+    const mockFinalizado = {
+      _id: 'rep-fin-1',
+      id_negocio: 'REP-2026-FIN-01',
+      id_entrante: mockStaffId,
+      servicio: { _id: mockServiceId, nombre: 'URGENCIA' },
+      fecha_inicio: new Date('2026-09-01T00:00:00.000Z'),
+      fecha_termino: new Date('2026-09-02T00:00:00.000Z'),
+      tipo_turno: '4TO_TURNO',
+      snapshot_secuencia: [
+        { dia: 1, sigla: 'L', turno_entrada: '08:00', turno_salida: '20:00', es_libre: false },
+      ],
+      status: REPLACEMENT_STATUS.FINALIZADO,
+    };
+
+    (Replacement.find as any).mockReturnValue({
+      populate: vi.fn().mockResolvedValue([mockFinalizado]),
+    });
+
+    const result = await PwaShiftsService.getShifts(mockStaffId, 9, 2026);
+
+    expect(Replacement.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
+      })
+    );
+    expect(result.replacementContracts).toHaveLength(1);
+    expect(result.replacementContracts[0].status).toBe('Finalizado');
+  });
+
+  it('elimina N+1 en cruce de mes: el día 28 del mes getHomeSummary llama getShifts del mes siguiente máximo 1 vez', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-28T15:00:00.000Z'));
+
+    (TurnAssignment.find as any).mockReturnValue({
+      populate: vi.fn().mockResolvedValue([]),
+    });
+    (Replacement.find as any).mockReturnValue({
+      populate: vi.fn().mockResolvedValue([]),
+    });
+
+    const getShiftsSpy = vi.spyOn(PwaShiftsService, 'getShifts');
+
+    try {
+      const home = await PwaShiftsService.getHomeSummary(mockStaffId);
+      expect(home.weeklyAgenda).toHaveLength(7);
+
+      const octCalls = getShiftsSpy.mock.calls.filter(
+        ([, month, year]) => month === 10 && year === 2026
+      );
+      expect(octCalls.length).toBeLessThanOrEqual(1);
+    } finally {
+      getShiftsSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

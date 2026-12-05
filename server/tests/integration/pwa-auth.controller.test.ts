@@ -18,6 +18,22 @@ vi.mock('../../models/staff.model', () => {
   };
 });
 
+vi.mock('../../config/redis.config', () => ({
+  default: {
+    quit: vi.fn(),
+    on: vi.fn(),
+    get: vi.fn(),
+    set: vi.fn(),
+    del: vi.fn(),
+  },
+  get: vi.fn(),
+  set: vi.fn(),
+  del: vi.fn(),
+  delPattern: vi.fn(),
+  incrWithTtl: vi.fn(),
+  consumeOtpIfMatch: vi.fn(),
+}));
+
 vi.mock('../../services/notification.service', () => ({
   default: {
     sendOTP: vi.fn(),
@@ -54,10 +70,7 @@ describe('PWA Auth Controller - Integration', () => {
         populate: vi.fn().mockResolvedValue(mockStaff),
       });
       // Rate limit check: less than 3 attempts
-      (redisConfig.get as any).mockImplementation((key: string) => {
-        if (key.includes('ratelimit')) return Promise.resolve(null);
-        return Promise.resolve(null);
-      });
+      (redisConfig as any).incrWithTtl.mockResolvedValue(1);
       (redisConfig.set as any).mockResolvedValue(undefined);
       (notificationService.sendOTP as any).mockResolvedValue(true);
 
@@ -115,11 +128,8 @@ describe('PWA Auth Controller - Integration', () => {
       (Staff.findOne as any).mockReturnValue({
         populate: vi.fn().mockResolvedValue(mockStaff),
       });
-      // Simulamos que el rate limit ya llegó a 3 intentos
-      (redisConfig.get as any).mockImplementation((key: string) => {
-        if (key.includes('ratelimit')) return Promise.resolve(3);
-        return Promise.resolve(null);
-      });
+      // Simulamos que el rate limit superó 3 intentos
+      (redisConfig as any).incrWithTtl.mockResolvedValue(4);
 
       const response = await request(app)
         .post('/api/pwa/auth/request-otp')
@@ -137,10 +147,8 @@ describe('PWA Auth Controller - Integration', () => {
       (Staff.findOne as any).mockReturnValue({
         populate: vi.fn().mockResolvedValue(mockStaff),
       });
-      (redisConfig.get as any).mockImplementation((key: string) => {
-        if (key.includes('pwa:otp:')) return Promise.resolve('749201');
-        return Promise.resolve(null);
-      });
+      (redisConfig.get as any).mockResolvedValue(null);
+      (redisConfig as any).consumeOtpIfMatch.mockResolvedValue(true);
       (redisConfig.del as any).mockResolvedValue(undefined);
 
       const response = await request(app)
@@ -153,8 +161,11 @@ describe('PWA Auth Controller - Integration', () => {
       expect(response.body.data.staff.contractType).toBe('HONORARIO');
       expect(response.body.data.staff.estamento).toBe('TECNICO');
 
-      // Verificamos que se limpie el OTP de Redis
-      expect(redisConfig.del).toHaveBeenCalledWith(expect.stringContaining('pwa:otp:12345678-9'));
+      // Verificamos que se consuma atómicamente el OTP de Redis
+      expect((redisConfig as any).consumeOtpIfMatch).toHaveBeenCalledWith(
+        expect.stringContaining('pwa:otp:12345678-9'),
+        '749201'
+      );
 
       // Verificamos cookie de sesión HttpOnly y SameSite
       const cookies = response.headers['set-cookie'];
@@ -166,6 +177,8 @@ describe('PWA Auth Controller - Integration', () => {
 
     it('debería retornar 400 si el OTP es incorrecto o ya expiró', async () => {
       (redisConfig.get as any).mockResolvedValue(null); // No existe en Redis
+      (redisConfig as any).consumeOtpIfMatch.mockResolvedValue(false);
+      (redisConfig as any).incrWithTtl.mockResolvedValue(1);
 
       const response = await request(app)
         .post('/api/pwa/auth/verify-otp')
@@ -249,6 +262,85 @@ describe('PWA Auth Controller - Integration', () => {
       const cookies = response.headers['set-cookie'];
       expect(cookies).toBeDefined();
       expect(cookies[0]).toMatch(/zuriapp_pwa_session=;/);
+    });
+  });
+
+  describe('Atomicidad OTP y Rate Limit con Redis atómico (F-20)', () => {
+    it('dos llamadas concurrentes a verifyOtp con el mismo código válido solo logran 1 éxito (200) y la segunda falla con 400', async () => {
+      const store = new Map<string, string>();
+      store.set('pwa:otp:12345678-9', '749201');
+
+      (Staff.findOne as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue(mockStaff),
+      });
+      (redisConfig.get as any).mockImplementation(async (key: string) => {
+        const val = store.get(key);
+        return val !== undefined ? val : null;
+      });
+      (redisConfig.del as any).mockImplementation(async (key: string) => {
+        store.delete(key);
+      });
+      (redisConfig as any).incrWithTtl.mockImplementation(async (key: string) => {
+        const next = Number(store.get(key) || '0') + 1;
+        store.set(key, String(next));
+        return next;
+      });
+      (redisConfig as any).consumeOtpIfMatch.mockImplementation(
+        async (key: string, expected: string) => {
+          const current = store.get(key);
+          if (current === expected) {
+            store.delete(key);
+            return true;
+          }
+          return false;
+        }
+      );
+
+      const [res1, res2] = await Promise.all([
+        request(app).post('/api/pwa/auth/verify-otp').send({ rut: '12.345.678-9', otp: '749201' }),
+        request(app).post('/api/pwa/auth/verify-otp').send({ rut: '12.345.678-9', otp: '749201' }),
+      ]);
+
+      const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 400]);
+      expect((redisConfig as any).consumeOtpIfMatch).toHaveBeenCalledTimes(2);
+    });
+
+    it('requestOtp usa incrWithTtl y bloquea al superar 3 intentos con 429 { success: false, message }', async () => {
+      const counters = new Map<string, number>();
+
+      (Staff.findOne as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue(mockStaff),
+      });
+      (redisConfig.set as any).mockResolvedValue(undefined);
+      (notificationService.sendOTP as any).mockResolvedValue(true);
+      (redisConfig as any).incrWithTtl.mockImplementation(async (key: string) => {
+        const next = (counters.get(key) || 0) + 1;
+        counters.set(key, next);
+        return next;
+      });
+
+      for (let i = 0; i < 3; i++) {
+        const okRes = await request(app)
+          .post('/api/pwa/auth/request-otp')
+          .send({ rut: '12.345.678-9' });
+        expect(okRes.status).toBe(200);
+      }
+
+      const blockedRes = await request(app)
+        .post('/api/pwa/auth/request-otp')
+        .send({ rut: '12.345.678-9' });
+
+      expect(blockedRes.status).toBe(429);
+      expect(blockedRes.body).toMatchObject({
+        success: false,
+        message: expect.stringMatching(/límite de intentos/i),
+      });
+      expect(blockedRes.body).not.toHaveProperty('error');
+      expect((redisConfig as any).incrWithTtl).toHaveBeenCalledWith(
+        'pwa:otp:ratelimit:12345678-9',
+        600
+      );
     });
   });
 });

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import PwaShiftsService from '../services/pwa-shifts.service';
 import PwaReportService from '../services/pwa-report.service';
+import { getChileMonthYear } from '../utils/date.util';
 
 export const getHomeSummaryHandler = async (
   req: Request,
@@ -23,8 +24,9 @@ export const getShiftsHandler = async (
 ) => {
   try {
     const staffId = (req as any).staff._id.toString();
-    const month = req.query.month ? Number(req.query.month) : new Date().getMonth() + 1;
-    const year = req.query.year ? Number(req.query.year) : new Date().getFullYear();
+    const { month: defaultMonth, year: defaultYear } = getChileMonthYear();
+    const month = req.query.month ? Number(req.query.month) : defaultMonth;
+    const year = req.query.year ? Number(req.query.year) : defaultYear;
 
     const data = await PwaShiftsService.getShifts(staffId, month, year);
     return res.status(200).json({ success: true, data });
@@ -50,10 +52,7 @@ export const confirmShiftHandler = async (
       date
     );
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -76,10 +75,7 @@ export const reportUnavailableHandler = async (
       reason
     );
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
+  } catch (error) {
     next(error);
   }
 };
@@ -91,8 +87,9 @@ export const getAdvanceReportHandler = async (
 ) => {
   try {
     const staffId = (req as any).staff._id.toString();
-    const month = req.query.month ? Number(req.query.month) : new Date().getMonth() + 1;
-    const year = req.query.year ? Number(req.query.year) : new Date().getFullYear();
+    const { month: defaultMonth, year: defaultYear } = getChileMonthYear();
+    const month = req.query.month ? Number(req.query.month) : defaultMonth;
+    const year = req.query.year ? Number(req.query.year) : defaultYear;
 
     const pdfBuffer = await PwaReportService.generateAdvancePDF(staffId, month, year);
     res.setHeader('Content-Type', 'application/pdf');
@@ -110,8 +107,9 @@ export const getCartolaReportHandler = async (
 ) => {
   try {
     const staffId = (req as any).staff._id.toString();
-    const month = req.query.month ? Number(req.query.month) : new Date().getMonth() + 1;
-    const year = req.query.year ? Number(req.query.year) : new Date().getFullYear();
+    const { month: defaultMonth, year: defaultYear } = getChileMonthYear();
+    const month = req.query.month ? Number(req.query.month) : defaultMonth;
+    const year = req.query.year ? Number(req.query.year) : defaultYear;
 
     const pdfBuffer = await PwaReportService.generateCartolaPDF(staffId, month, year);
     res.setHeader('Content-Type', 'application/pdf');
@@ -138,10 +136,7 @@ export const getReplacementVoucherHandler = async (
       `inline; filename="comprobante_reemplazo_${replacementId}.pdf"`
     );
     return res.send(pdfBuffer);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
+  } catch (error) {
     next(error);
   }
 };

@@ -1,13 +1,14 @@
 import * as ReportService from "./report.service";
+import { getChileMonthYear } from "../utils/date.util";
 
 /**
  * Servicio para gestionar las integraciones y vistas públicas.
  */
 
 async function getPublicUserShifts(userId: string, monthStr?: string, yearStr?: string) {
-  const now = new Date();
-  const month = monthStr ? Number(monthStr) : now.getMonth() + 1;
-  const year = yearStr ? Number(yearStr) : now.getFullYear();
+  const { month: defaultMonth, year: defaultYear } = getChileMonthYear();
+  const month = monthStr ? Number(monthStr) : defaultMonth;
+  const year = yearStr ? Number(yearStr) : defaultYear;
 
   try {
     const data = await ReportService.getMonthlyReport({

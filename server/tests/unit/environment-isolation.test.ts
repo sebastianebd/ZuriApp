@@ -13,6 +13,51 @@ import logger from "../../config/logger.config";
 import app from "../../app";
 
 vi.mock("axios");
+
+const { redisStore } = vi.hoisted(() => ({
+  redisStore: new Map<string, string>(),
+}));
+
+vi.mock("../../config/redis.config", () => {
+  const get = vi.fn(async (key: string) => redisStore.get(key) ?? null);
+  const set = vi.fn(async (key: string, value: unknown) => {
+    redisStore.set(key, typeof value === "string" ? value : JSON.stringify(value));
+  });
+  const del = vi.fn(async (key: string) => {
+    redisStore.delete(key);
+  });
+  const delPattern = vi.fn(async () => {});
+  const incrWithTtl = vi.fn(async (key: string, _ttlSeconds: number) => {
+    const next = Number(redisStore.get(key) ?? "0") + 1;
+    redisStore.set(key, String(next));
+    return next;
+  });
+  const consumeOtpIfMatch = vi.fn(async (key: string, expectedOtp: string) => {
+    const current = await get(key);
+    if (current === expectedOtp || current === JSON.stringify(expectedOtp)) {
+      await del(key);
+      return true;
+    }
+    return false;
+  });
+
+  return {
+    default: {
+      quit: vi.fn(),
+      on: vi.fn(),
+      get,
+      set,
+      del,
+    },
+    get,
+    set,
+    del,
+    delPattern,
+    incrWithTtl,
+    consumeOtpIfMatch,
+  };
+});
+
 vi.mock("../../models/staff.model", () => ({
   STAFF_AUDIT_FIELDS: ["rut", "firstName", "lastName", "email", "phone", "isActive", "roleId", "positionId"],
   default: {
@@ -26,6 +71,7 @@ describe("Segregación y Blindaje de Entornos (Local vs Stage vs Production)", (
 
   beforeEach(() => {
     vi.clearAllMocks();
+    redisStore.clear();
     process.env = { ...originalEnv };
     delete process.env.ALLOW_REAL_EXTERNAL_APIS;
     delete process.env.ALLOW_DEV_MOCKS;

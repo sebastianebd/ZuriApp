@@ -1,11 +1,20 @@
 import mongoose from 'mongoose';
 import TurnAssignment from '../models/turn-assignment.model';
-import Replacement from '../models/replacement.model';
+import Replacement, {
+  EXCLUDED_REPLACEMENT_STATUSES,
+  REPLACEMENT_STATUS,
+} from '../models/replacement.model';
 import ShiftConfirmation from '../models/shift-confirmation.model';
 import Alert from '../models/alert.model';
 import Staff from '../models/staff.model';
 import Period from '../models/period.model';
 import socketService from './socket.service';
+import logger from '../config/logger.config';
+import { AppError } from '../errors/app-error';
+import {
+  nowInChile,
+  toCalendarDateUtc,
+} from '../utils/date.util';
 import {
   PortalHomeSummaryDTO,
   PortalShiftsResponseDTO,
@@ -16,27 +25,37 @@ import {
 
 export class PwaShiftsService {
   static async getHomeSummary(staffId: string): Promise<PortalHomeSummaryDTO> {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayChile = nowInChile().startOf('day');
+    const currentMonth = todayChile.month() + 1;
+    const currentYear = todayChile.year();
+    const todayStr = todayChile.format('YYYY-MM-DD');
 
-    const sevenDaysLater = new Date(today);
-    sevenDaysLater.setDate(sevenDaysLater.getDate() + 7);
+    // Cache local de turnos por mes para evitar N+1 en cruce de mes
+    const monthShiftsCache = new Map<string, PortalShiftsResponseDTO>();
+    const getCachedMonthShifts = async (
+      month: number,
+      year: number,
+    ): Promise<PortalShiftsResponseDTO> => {
+      const cacheKey = `${year}-${month}`;
+      const existing = monthShiftsCache.get(cacheKey);
+      if (existing) {
+        return existing;
+      }
+      const data = await PwaShiftsService.getShifts(staffId, month, year);
+      monthShiftsCache.set(cacheKey, data);
+      return data;
+    };
 
     // 1. Obtener los turnos reales del mes actual
-    const currentMonthData = await PwaShiftsService.getShifts(
-      staffId,
-      today.getMonth() + 1,
-      today.getFullYear()
-    );
-
-    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const currentMonthData = await getCachedMonthShifts(currentMonth, currentYear);
 
     // 2. Determinar el Próximo Turno real a partir de hoy
     let upcomingWorkShift = currentMonthData.shifts.find((s) => s.date >= todayStr && s.isWorkDay);
     if (!upcomingWorkShift) {
-      const nextMonth = today.getMonth() === 11 ? 1 : today.getMonth() + 2;
-      const nextYear = today.getMonth() === 11 ? today.getFullYear() + 1 : today.getFullYear();
-      const nextMonthData = await PwaShiftsService.getShifts(staffId, nextMonth, nextYear);
+      const nextMonthDate = todayChile.add(1, 'month');
+      const nextMonth = nextMonthDate.month() + 1;
+      const nextYear = nextMonthDate.year();
+      const nextMonthData = await getCachedMonthShifts(nextMonth, nextYear);
       upcomingWorkShift = nextMonthData.shifts.find((s) => s.isWorkDay);
     }
 
@@ -77,15 +96,14 @@ export class PwaShiftsService {
     const dayNames = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
     for (let i = 0; i < 7; i++) {
-      const d = new Date(today);
-      d.setDate(d.getDate() + i);
-      const dStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const d = todayChile.add(i, 'day');
+      const dStr = d.format('YYYY-MM-DD');
 
       let shiftMatch = currentMonthData.shifts.find((s) => s.date === dStr);
-      if (!shiftMatch && d.getMonth() !== today.getMonth()) {
-        const dMonth = d.getMonth() + 1;
-        const dYear = d.getFullYear();
-        const nextMonthData = await PwaShiftsService.getShifts(staffId, dMonth, dYear);
+      if (!shiftMatch && (d.month() + 1 !== currentMonth || d.year() !== currentYear)) {
+        const dMonth = d.month() + 1;
+        const dYear = d.year();
+        const nextMonthData = await getCachedMonthShifts(dMonth, dYear);
         shiftMatch = nextMonthData.shifts.find((s) => s.date === dStr);
       }
 
@@ -103,7 +121,7 @@ export class PwaShiftsService {
 
       weeklyAgenda.push({
         date: dStr,
-        dayName: dayNames[d.getDay()],
+        dayName: dayNames[d.day()],
         sigla: sigla === '-' ? '' : sigla,
         isWorkDay: isWork,
         isReplacement: !!shiftMatch?.isReplacement,
@@ -140,7 +158,8 @@ export class PwaShiftsService {
         }
         isHonorario = staffDoc?.contractType === 'HONORARIO';
       }
-    } catch {
+    } catch (error) {
+      logger.warn(`[PwaShiftsService] Error al consultar contractType de staff ${staffId}:`, error);
       isHonorario = false;
     }
 
@@ -154,7 +173,7 @@ export class PwaShiftsService {
         id_entrante: staffId,
         fecha_inicio: { $lte: periodEnd },
         fecha_termino: { $gte: periodStart },
-        status: { $nin: ['anulado', 'ANULADO'] },
+        status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
       }).populate(['servicio', 'turn_type_id']),
       ShiftConfirmation.find({
         staffId,
@@ -198,8 +217,8 @@ export class PwaShiftsService {
             );
           }
         });
-      } catch {
-        // Fallback si el modelo no está disponible
+      } catch (error) {
+        logger.warn('[PwaShiftsService] Fallback TurnTypeModel no disponible:', error);
       }
     }
 
@@ -249,7 +268,9 @@ export class PwaShiftsService {
         startDate: repStartStr,
         endDate: repEndStr,
         totalDays: diffDays,
-        status: (rep.corte_anticipado ? 'Corte Anticipado' : (rep.status === 'finalizado' ? 'Finalizado' : 'Activo')) as any,
+        status: (rep.corte_anticipado
+          ? 'Corte Anticipado'
+          : (rep.status === REPLACEMENT_STATUS.FINALIZADO ? 'Finalizado' : 'Activo')) as any,
         shiftsCommittedCount: committedShifts,
         origin: 'Asignación Directa',
       };
@@ -334,16 +355,15 @@ export class PwaShiftsService {
 
       // 2. Si no hay reemplazo, evaluar si tiene asignación de rol de turnos regular (Planta / Contrata)
       const activeAsgn = assignments.find((asgn: any) => {
-        const asgnStart = new Date(asgn.start_date);
-        asgnStart.setHours(0, 0, 0, 0);
-        const asgnEnd = asgn.end_date ? new Date(asgn.end_date) : new Date(9999, 11, 31);
-        asgnEnd.setHours(23, 59, 59, 999);
+        const asgnStart = toCalendarDateUtc(asgn.start_date);
+        const asgnEnd = asgn.end_date
+          ? toCalendarDateUtc(asgn.end_date)
+          : new Date(Date.UTC(9999, 11, 31));
         return currentDate >= asgnStart && currentDate <= asgnEnd;
       });
 
       if (activeAsgn) {
-        const asgnStart = new Date(activeAsgn.start_date);
-        asgnStart.setHours(0, 0, 0, 0);
+        const asgnStart = toCalendarDateUtc(activeAsgn.start_date);
         const diffDays = Math.round((currentDate.getTime() - asgnStart.getTime()) / (1000 * 60 * 60 * 24));
         const seq = (activeAsgn.snapshot_secuencia && activeAsgn.snapshot_secuencia.length > 0)
           ? activeAsgn.snapshot_secuencia
@@ -415,34 +435,26 @@ export class PwaShiftsService {
     if (assignmentModel === 'Replacement') {
       const rep = await Replacement.findById(assignmentId).populate('servicio');
       if (!rep) {
-        const error: any = new Error('Reemplazo no encontrado');
-        error.status = 404;
-        throw error;
+        throw new AppError(404, 'Reemplazo no encontrado');
       }
       const entranteId = (rep.id_entrante as any)?._id?.toString() || (rep.id_entrante as any)?.toString();
       if (entranteId !== staffId) {
-        const error: any = new Error('No tienes autorización para confirmar este turno');
-        error.status = 403;
-        throw error;
+        throw new AppError(403, 'No tienes autorización para confirmar este turno');
       }
       serviceId = (rep.servicio as any)?._id || rep.servicio;
     } else {
       const asgn = await TurnAssignment.findById(assignmentId).populate('service');
       if (!asgn) {
-        const error: any = new Error('Turno no encontrado');
-        error.status = 404;
-        throw error;
+        throw new AppError(404, 'Turno no encontrado');
       }
       const asgnStaffId = (asgn.staffId as any)?._id?.toString() || (asgn.staffId as any)?.toString();
       if (asgnStaffId !== staffId) {
-        const error: any = new Error('No tienes autorización para confirmar este turno');
-        error.status = 403;
-        throw error;
+        throw new AppError(403, 'No tienes autorización para confirmar este turno');
       }
       serviceId = (asgn.service as any)?._id || asgn.service;
     }
 
-    const targetDate = new Date(dateStr);
+    const targetDate = toCalendarDateUtc(dateStr);
 
     await ShiftConfirmation.findOneAndUpdate(
       { staffId, assignmentId, date: targetDate },
@@ -480,36 +492,28 @@ export class PwaShiftsService {
     if (assignmentModel === 'Replacement') {
       const rep = await Replacement.findById(assignmentId).populate('servicio');
       if (!rep) {
-        const error: any = new Error('Reemplazo no encontrado');
-        error.status = 404;
-        throw error;
+        throw new AppError(404, 'Reemplazo no encontrado');
       }
       const entranteId = (rep.id_entrante as any)?._id?.toString() || (rep.id_entrante as any)?.toString();
       if (entranteId !== staffId) {
-        const error: any = new Error('No tienes autorización para reportar este turno');
-        error.status = 403;
-        throw error;
+        throw new AppError(403, 'No tienes autorización para reportar este turno');
       }
       serviceId = (rep.servicio as any)?._id || rep.servicio;
       serviceName = (rep.servicio as any)?.nombre || serviceName;
     } else {
       const asgn = await TurnAssignment.findById(assignmentId).populate('service');
       if (!asgn) {
-        const error: any = new Error('Turno no encontrado');
-        error.status = 404;
-        throw error;
+        throw new AppError(404, 'Turno no encontrado');
       }
       const asgnStaffId = (asgn.staffId as any)?._id?.toString() || (asgn.staffId as any)?.toString();
       if (asgnStaffId !== staffId) {
-        const error: any = new Error('No tienes autorización para reportar este turno');
-        error.status = 403;
-        throw error;
+        throw new AppError(403, 'No tienes autorización para reportar este turno');
       }
       serviceId = (asgn.service as any)?._id || asgn.service;
       serviceName = (asgn.service as any)?.nombre || serviceName;
     }
 
-    const targetDate = new Date(dateStr);
+    const targetDate = toCalendarDateUtc(dateStr);
 
     // 1. Guardar en ShiftConfirmation
     await ShiftConfirmation.findOneAndUpdate(

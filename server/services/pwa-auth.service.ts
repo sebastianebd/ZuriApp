@@ -7,6 +7,7 @@ import { PwaStaffProfileDTO, RequestOtpResponseDTO } from '../types/pwa-auth.typ
 import logger from '../config/logger.config';
 import env from '../config/env.config';
 import { maskPhone, maskRut } from '../utils/mask.util';
+import { AppError } from '../errors/app-error';
 
 export { maskPhone, maskRut };
 
@@ -27,11 +28,9 @@ export class PwaAuthService {
     const cleanRut = normalizeRut(rut);
     const rateLimitKey = `pwa:otp:ratelimit:${cleanRut}`;
 
-    const attempts = await redisConfig.get(rateLimitKey);
-    if (attempts && Number(attempts) >= 3) {
-      const error: any = new Error('Has superado el límite de intentos. Por favor espera unos minutos.');
-      error.status = 429;
-      throw error;
+    const attempts = await redisConfig.incrWithTtl(rateLimitKey, 600);
+    if (attempts > 3) {
+      throw new AppError(429, 'Has superado el límite de intentos. Por favor espera unos minutos.');
     }
 
     const staff = await Staff.findOne({
@@ -41,9 +40,7 @@ export class PwaAuthService {
     }).populate('positionId');
 
     if (!staff) {
-      const error: any = new Error('Funcionario no encontrado o inactivo');
-      error.status = 404;
-      throw error;
+      throw new AppError(404, 'Funcionario no encontrado o inactivo');
     }
 
     const otp = crypto.randomInt(100000, 1000000).toString();
@@ -51,9 +48,6 @@ export class PwaAuthService {
 
     // TTL de 10 minutos (600s)
     await redisConfig.set(otpKey, otp, 600);
-
-    const currentAttempts = attempts ? Number(attempts) : 0;
-    await redisConfig.set(rateLimitKey, currentAttempts + 1, 600);
 
     if (env.isLocal) {
       logger.info('\n======================================================');
@@ -94,23 +88,25 @@ export class PwaAuthService {
     const failedAttempts = await redisConfig.get(verifyAttemptsKey);
     if (failedAttempts && Number(failedAttempts) >= 5) {
       await redisConfig.del(otpKey);
-      const error: any = new Error(
+      throw new AppError(
+        429,
         'Has superado el límite de intentos de verificación. Solicita un nuevo código.'
       );
-      error.status = 429;
-      throw error;
     }
 
-    const storedOtp = await redisConfig.get(otpKey);
-    if (!storedOtp || storedOtp !== otp) {
-      const currentFailed = failedAttempts ? Number(failedAttempts) : 0;
-      await redisConfig.set(verifyAttemptsKey, currentFailed + 1, 600);
-      const error: any = new Error('Código de verificación inválido o expirado');
-      error.status = 400;
-      throw error;
+    const consumed = await redisConfig.consumeOtpIfMatch(otpKey, otp);
+    if (!consumed) {
+      const attempts = await redisConfig.incrWithTtl(verifyAttemptsKey, 600);
+      if (attempts >= 5) {
+        await redisConfig.del(otpKey);
+        throw new AppError(
+          429,
+          'Has superado el límite de intentos de verificación. Solicita un nuevo código.'
+        );
+      }
+      throw new AppError(400, 'Código de verificación inválido o expirado');
     }
 
-    await redisConfig.del(otpKey);
     await redisConfig.del(verifyAttemptsKey);
 
     const staff = await Staff.findOne({
@@ -120,9 +116,7 @@ export class PwaAuthService {
     }).populate('positionId');
 
     if (!staff) {
-      const error: any = new Error('Funcionario no encontrado o inactivo');
-      error.status = 404;
-      throw error;
+      throw new AppError(404, 'Funcionario no encontrado o inactivo');
     }
 
     const secret = env.JWT_PORTAL_SECRET || PORTAL_JWT_SECRET;
@@ -157,9 +151,7 @@ export class PwaAuthService {
   static async getMe(staffId: string): Promise<PwaStaffProfileDTO> {
     const staff = await Staff.findById(staffId).populate('positionId');
     if (!staff || !staff.isActive || staff.isDeleted) {
-      const error: any = new Error('Funcionario no encontrado o inactivo');
-      error.status = 404;
-      throw error;
+      throw new AppError(404, 'Funcionario no encontrado o inactivo');
     }
 
     const position: any = staff.positionId;
