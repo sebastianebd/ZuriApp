@@ -2,9 +2,10 @@ import mongoose, { FilterQuery } from "mongoose";
 import AuditLog, { IAuditLog } from "../models/audit.model";
 import "../models/staff.model";
 import logger from "../config/logger.config";
-import socketIO from "../config/socket";
+import socketService from "./socket.service";
 import { get, set, delPattern } from "../config/redis.config";
 import { AuditModelName, AUDIT_WHITELISTS } from "../config/audit.registry";
+import { getChileDayRangeUtc, nowInChile } from "../utils/date.util";
 
 async function logAction(
   action: string,
@@ -30,26 +31,20 @@ async function logAction(
     // Invalidar caché general de auditoría para asegurar consistencia
     // al listar desde la UI, ya que si no los nuevos registros no se ven.
     await delPattern('audit:*');
-    // Notificaciones en Tiempo Real (Fire-and-Forget):
-    // Emitimos el evento vía Socket.IO para actualizar dashboards de administradores activos.
-    // Envolvemos esto en try/catch independiente porque un fallo en el sistema de notificación (o si socketIO no está init)
-    // NO debe interrumpir el flujo principal de negocio ni el registro de auditoría.
-    try {
-      const io = socketIO.getIO();
-      io.emit("audit:update", {
-        action,
-        module,
-        account: account.name,
-        description,
-      });
-    } catch (err) {
-      // Silencioso: Es común en entornos de scripts/tests donde Socket no está levantado.
-    }
-  } catch (error: any) {
+    // Notificaciones en Tiempo Real (Fire-and-Forget vía fachada SocketService):
+    // socketService.emitAuditUpdate emite a sala desktop:all y captura errores con logger.warn fail-safe.
+    socketService.emitAuditUpdate({
+      action,
+      module,
+      account: account.name,
+      description,
+    });
+  } catch (error: unknown) {
     // Fallback de Seguridad:
-    // Si falla el registro de auditoría (ej: DB caída), lo logueamos a archivo/consola
+    // Si falla el registro de auditoría (ej: DB caída), lo logueamos
     // para no perder la trazabilidad del error, aunque se pierda el audit record.
-    logger.error(`Error al registrar auditoría: ${error.message}`);
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error(`Error al registrar auditoría: ${message}`);
   }
 }
 
@@ -80,14 +75,13 @@ async function getLogs(
   }
 
   if (filters.startDate || filters.endDate) {
-    // Manejo de rangos de fecha para created_at
-    const dateQuery: any = {};
-    if (filters.startDate) dateQuery.$gte = new Date(filters.startDate);
+    // Manejo de rangos de fecha en zona horaria America/Santiago
+    const dateQuery: { $gte?: Date; $lte?: Date } = {};
+    if (filters.startDate) {
+      dateQuery.$gte = getChileDayRangeUtc(filters.startDate.slice(0, 10)).start;
+    }
     if (filters.endDate) {
-      // Ajustamos al final del día para incluir registros ocurridos durante la fecha de término.
-      const end = new Date(filters.endDate);
-      end.setHours(23, 59, 59, 999);
-      dateQuery.$lte = end;
+      dateQuery.$lte = getChileDayRangeUtc(filters.endDate.slice(0, 10)).end;
     }
     if (Object.keys(dateQuery).length > 0) query.created_at = dateQuery;
   }
@@ -141,11 +135,9 @@ function generateDiff(oldData: any, newData: any, modelName: AuditModelName): st
       const t1 = new Date(oldVal).getTime();
       const t2 = new Date(newVal).getTime();
       if (!isNaN(t1) && !isNaN(t2) && t1 !== t2) {
-        changes.push(
-          `${key}: ${new Date(t1).toLocaleString()} -> ${new Date(
-            t2,
-          ).toLocaleString()}`,
-        );
+        const formattedOld = nowInChile(new Date(t1)).format("DD/MM/YYYY HH:mm:ss");
+        const formattedNew = nowInChile(new Date(t2)).format("DD/MM/YYYY HH:mm:ss");
+        changes.push(`${key}: ${formattedOld} -> ${formattedNew}`);
       }
       return;
     }

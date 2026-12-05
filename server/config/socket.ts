@@ -1,12 +1,50 @@
 import { Server, Socket } from "socket.io";
-import { Server as HttpServer } from "http";
+import { Server as HttpServer, IncomingMessage } from "http";
 import jwt from "jsonwebtoken";
 import logger from "./logger.config";
 import redis from "./redis.config"; // Cliente Redis compartido
 import Account from "../models/account.model";
 import Staff from "../models/staff.model";
 import Service from "../models/service.model";
+import env from "./env.config";
 import { PORTAL_JWT_SECRET } from "../services/pwa-auth.service";
+
+interface SocketRoleContext {
+  hasSystemAccess?: boolean;
+  level?: number;
+  code?: string;
+}
+
+interface SocketStaffContext {
+  _id?: { toString(): string } | string;
+  firstName?: string;
+  lastName?: string;
+  contractType?: string;
+  isActive?: boolean;
+  isDeleted?: boolean;
+  roleId?: SocketRoleContext | string | null;
+}
+
+interface SocketAccountContext {
+  id: string;
+  rut: string;
+  name: string;
+  level?: number;
+}
+
+interface AuthenticatedSocketRequest extends IncomingMessage {
+  account?: SocketAccountContext;
+  staff?: SocketStaffContext;
+  isPortalUser?: boolean;
+}
+
+interface PopulatableStaffQuery {
+  populate?: (path: string) => Promise<SocketStaffContext | null>;
+}
+
+interface LeanableServiceQuery {
+  lean?: () => Promise<Array<{ _id: { toString(): string } | string }>>;
+}
 
 let ioInstance: Server | undefined;
 
@@ -23,19 +61,32 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
   return list;
 }
 
+function getPopulatedRole(
+  role: SocketStaffContext["roleId"],
+): SocketRoleContext | null {
+  if (!role || typeof role !== "object") return null;
+  return role;
+}
+
 /**
  * Middleware de Autenticación Híbrida para Socket.IO.
  * Soporta credenciales de:
  * 1. Cuentas de Escritorio / Jefatura (JWT firmado con ACCESS_TOKEN_SECRET en auth.token o Authorization header).
  * 2. Funcionarios PWA / Honorarios (JWT firmado con PORTAL_JWT_SECRET en cookie zuriapp_pwa_session o auth.pwaToken).
  */
-export const socketAuthMiddleware = async (socket: Socket, next: (err?: Error) => void) => {
+export const socketAuthMiddleware = async (
+  socket: Socket,
+  next: (err?: Error) => void,
+) => {
   try {
-    const auth = socket.handshake.auth || {};
+    const auth = (socket.handshake.auth || {}) as {
+      token?: string;
+      pwaToken?: string;
+    };
     const headers = socket.handshake.headers || {};
     const cookies = parseCookies(headers.cookie);
 
-    let bearerToken =
+    const bearerToken =
       auth.token ||
       (headers.authorization?.startsWith("Bearer ")
         ? headers.authorization.split(" ")[1]
@@ -43,49 +94,61 @@ export const socketAuthMiddleware = async (socket: Socket, next: (err?: Error) =
 
     let pwaToken = auth.pwaToken || cookies.zuriapp_pwa_session;
 
-    const req = socket.request as any;
+    const req = socket.request as AuthenticatedSocketRequest;
 
     // Intento 1: Validar como Account (Sistema Web Desktop)
     if (bearerToken) {
+      let decodedDesktop: jwt.JwtPayload | null = null;
       try {
-        const decoded = jwt.verify(
-          bearerToken,
-          process.env.ACCESS_TOKEN_SECRET as string
-        ) as jwt.JwtPayload;
-
-        if (decoded?.id) {
-          const account = await Account.findById(decoded.id);
-          if (account && account.isActive) {
-            let staff: any = null;
-            if (account.staffId) {
-              const staffQuery = Staff.findById(account.staffId);
-              staff = typeof (staffQuery as any)?.populate === "function"
-                ? await (staffQuery as any).populate("roleId")
-                : await staffQuery;
-              if (staff && staff.isDeleted) {
-                return next(new Error("401: Cuenta inactiva o eliminada"));
-              }
-            }
-            const staffName = staff
-              ? `${staff.firstName || ''} ${staff.lastName || ''}`.trim()
-              : account.rut;
-
-            req.account = {
-              id: account._id.toString(),
-              rut: account.rut,
-              name: staffName,
-            };
-            if (staff) {
-              req.staff = staff;
-            }
-            return next();
-          }
+        const verified = jwt.verify(bearerToken, env.ACCESS_TOKEN_SECRET);
+        if (typeof verified === "object" && verified !== null) {
+          decodedDesktop = verified as jwt.JwtPayload;
         }
       } catch {
         // Si no validó como desktop token, intentamos si era un token de portal
         if (!pwaToken) {
           pwaToken = bearerToken;
         }
+      }
+
+      if (decodedDesktop?.id) {
+        const account = await Account.findById(decodedDesktop.id);
+        if (!account || !account.isActive || !account.staffId) {
+          return next(new Error("401: Cuenta inactiva o sin acceso al sistema"));
+        }
+
+        const staffQuery = Staff.findById(account.staffId) as unknown as
+          | (PopulatableStaffQuery & PromiseLike<SocketStaffContext | null>)
+          | null;
+
+        const staff =
+          staffQuery && typeof staffQuery.populate === "function"
+            ? await staffQuery.populate("roleId")
+            : await staffQuery;
+
+        const role = getPopulatedRole(staff?.roleId);
+
+        if (
+          !staff ||
+          staff.isDeleted ||
+          !staff.isActive ||
+          role?.hasSystemAccess !== true
+        ) {
+          return next(new Error("401: Cuenta inactiva o sin acceso al sistema"));
+        }
+
+        const staffName =
+          `${staff.firstName || ""} ${staff.lastName || ""}`.trim() ||
+          account.rut;
+
+        req.account = {
+          id: account._id.toString(),
+          rut: account.rut,
+          name: staffName,
+        };
+        req.staff = staff;
+        req.isPortalUser = false;
+        return next();
       }
     }
 
@@ -94,11 +157,13 @@ export const socketAuthMiddleware = async (socket: Socket, next: (err?: Error) =
       try {
         const decoded = jwt.verify(
           pwaToken,
-          PORTAL_JWT_SECRET
+          env.JWT_PORTAL_SECRET || PORTAL_JWT_SECRET,
         ) as jwt.JwtPayload;
 
         if (decoded?.staffId) {
-          const staff = await Staff.findById(decoded.staffId);
+          const staff = (await Staff.findById(
+            decoded.staffId,
+          )) as unknown as SocketStaffContext | null;
           if (staff && staff.isActive && !staff.isDeleted) {
             req.staff = staff;
             req.isPortalUser = true;
@@ -110,9 +175,13 @@ export const socketAuthMiddleware = async (socket: Socket, next: (err?: Error) =
       }
     }
 
-    logger.warn(`[SocketAuth] Rechazada conexión socket ${socket.id}: No autenticado`);
-    return next(new Error("401: Acceso no autorizado: se requiere token o sesión válida"));
-  } catch (error: any) {
+    logger.warn(
+      `[SocketAuth] Rechazada conexión socket ${socket.id}: No autenticado`,
+    );
+    return next(
+      new Error("401: Acceso no autorizado: se requiere token o sesión válida"),
+    );
+  } catch (error: unknown) {
     logger.error(`[SocketAuth] Error inesperado en handshake: ${error}`);
     return next(new Error("500: Error interno de autenticación"));
   }
@@ -137,54 +206,85 @@ const init = (httpServer: HttpServer, clientUrl: string | string[]): Server => {
   ioInstance.use(socketAuthMiddleware);
 
   ioInstance.on("connection", async (socket: Socket) => {
-    logger.info(`🟢 Cliente conectado: ${socket.id}`);
+    logger.debug(`🟢 Cliente conectado: ${socket.id}`);
 
-    const req = socket.request as any;
-    const accountId = req.account?.id;
+    const req = socket.request as AuthenticatedSocketRequest;
+    const isPortalUser = req.isPortalUser === true;
+    const accountId = !isPortalUser ? req.account?.id : undefined;
     const staff = req.staff;
+    const staffId = staff?._id?.toString();
 
+    // Todo socket autenticado con staff._id se une a su sala personal
+    if (staffId) {
+      socket.join(`staff:${staffId}`);
+      logger.debug(`📡 Socket ${socket.id} unido a sala personal staff:${staffId}`);
+    }
+
+    const role = getPopulatedRole(staff?.roleId);
     const isAdmin =
-      staff?.roleId?.level === 100 ||
-      staff?.roleId?.code === "ADMIN" ||
-      (req.account as any)?.level === 100;
+      !isPortalUser &&
+      Boolean(accountId) &&
+      (role?.level === 100 ||
+        role?.code === "ADMIN" ||
+        role?.code === "SYS_ADMIN" ||
+        req.account?.level === 100);
 
-    if (isAdmin) {
-      socket.join("hospital:all");
-      logger.info(`📡 Socket ${socket.id} (Admin) unido a sala hospital:all`);
-    }
+    const allowedServiceIds = new Set<string>();
 
-    // Auto-unir a la sala de su servicio hospitalario si está asignado
-    const serviceId = staff?.serviceId?._id?.toString() || staff?.serviceId?.toString();
-    if (serviceId) {
-      socket.join(`service:${serviceId}`);
-      logger.info(`📡 Socket ${socket.id} auto-unido a sala service:${serviceId}`);
-    }
-
-    // Auto-unir a las salas de servicios donde ejerce rol de liderazgo (Jefe, Supervisor, Coordinador, Jefe de Turno)
-    if (staff?._id) {
-      try {
-        const assignedServices = await Service.find({
-          $or: [
-            { jefe_servicio: staff._id },
-            { supervisor: staff._id },
-            { coordinadores: staff._id },
-            { jefes_turno: staff._id },
-          ],
-          deleted_at: null,
-          activo: true,
-        }).select("_id");
-
-        assignedServices.forEach((s: any) => {
-          const sId = s._id.toString();
-          socket.join(`service:${sId}`);
-          logger.info(`📡 Socket ${socket.id} auto-unido a sala de jefatura service:${sId}`);
-        });
-      } catch (err) {
-        logger.warn(`[Socket] Error auto-uniendo a servicios de jefatura: ${err}`);
+    if (isPortalUser) {
+      // Usuarios PWA NUNCA ingresan a desktop:all, hospital:all ni service:{id}
+      if (staff?.contractType === "HONORARIO") {
+        socket.join("honorario:offers");
+        logger.debug(`📡 Socket PWA ${socket.id} unido a sala honorario:offers`);
       }
-    }
+    } else if (accountId) {
+      socket.join("desktop:all");
+      logger.debug(`📡 Socket Desktop ${socket.id} unido a sala desktop:all`);
 
-    if (accountId) {
+      if (isAdmin) {
+        socket.join("hospital:all");
+        logger.debug(`📡 Socket ${socket.id} (Admin) unido a sala hospital:all`);
+      }
+
+      // Auto-unir a salas de servicios donde ejerce jefatura (Jefe, Supervisor, Coordinador, Jefe de Turno)
+      if (staff?._id) {
+        try {
+          const serviceQuery = Service.find({
+            $or: [
+              { jefe_servicio: staff._id },
+              { supervisor: staff._id },
+              { coordinadores: staff._id },
+              { jefes_turno: staff._id },
+            ],
+            deleted_at: null,
+            activo: true,
+          }).select("_id") as unknown as
+            | (LeanableServiceQuery &
+                PromiseLike<Array<{ _id: { toString(): string } | string }>>)
+            | null;
+
+          const assignedServices =
+            serviceQuery && typeof serviceQuery.lean === "function"
+              ? await serviceQuery.lean()
+              : await serviceQuery;
+
+          if (Array.isArray(assignedServices)) {
+            assignedServices.forEach((s) => {
+              const sId = s._id.toString();
+              allowedServiceIds.add(sId);
+              socket.join(`service:${sId}`);
+              logger.debug(
+                `📡 Socket ${socket.id} auto-unido a sala de jefatura service:${sId}`,
+              );
+            });
+          }
+        } catch (err) {
+          logger.warn(
+            `[Socket] Error auto-uniendo a servicios de jefatura: ${err}`,
+          );
+        }
+      }
+
       const metadata = {
         socket_id: socket.id,
         ip: socket.handshake.address,
@@ -200,36 +300,53 @@ const init = (httpServer: HttpServer, clientUrl: string | string[]): Server => {
           "EX",
           86400,
         );
-        logger.info(`🔐 Sesión registrada en Redis para account: ${accountId}`);
+        logger.debug(`🔐 Sesión registrada en Redis para account: ${accountId}`);
       } catch (err) {
         logger.error(`❌ Error guardando sesión en Redis: ${err}`);
       }
     }
 
     socket.on("join:service", (srvId: string) => {
-      if (srvId) {
-        socket.join(`service:${srvId}`);
-        logger.info(`📡 Socket ${socket.id} unido a sala service:${srvId}`);
+      if (!srvId) return;
+      const cleanSrvId = String(srvId).trim();
+      if (isPortalUser) {
+        logger.warn(
+          `[Socket] Intento bloqueado de socket PWA ${socket.id} para unirse a sala service:${cleanSrvId}`,
+        );
+        return;
       }
+      if (!isAdmin && !allowedServiceIds.has(cleanSrvId)) {
+        logger.warn(
+          `[Socket] Acceso denegado a sala service:${cleanSrvId} para socket ${socket.id}`,
+        );
+        return;
+      }
+      socket.join(`service:${cleanSrvId}`);
+      logger.debug(`📡 Socket ${socket.id} unido a sala service:${cleanSrvId}`);
     });
 
     socket.on("leave:service", (srvId: string) => {
-      if (srvId) {
-        socket.leave(`service:${srvId}`);
-        logger.info(`📡 Socket ${socket.id} salió de sala service:${srvId}`);
+      if (!isPortalUser && srvId) {
+        const cleanSrvId = String(srvId).trim();
+        socket.leave(`service:${cleanSrvId}`);
+        logger.debug(`📡 Socket ${socket.id} salió de sala service:${cleanSrvId}`);
       }
     });
 
     socket.on("disconnect", async () => {
-      logger.info(`🔴 Cliente desconectado: ${socket.id}`);
+      logger.debug(`🔴 Cliente desconectado: ${socket.id}`);
       if (accountId) {
         try {
           const storedSession = await redis.get(`active_session:${accountId}`);
           if (storedSession) {
-            const sessionData = JSON.parse(storedSession);
+            const sessionData = JSON.parse(storedSession) as {
+              socket_id?: string;
+            };
             if (sessionData.socket_id === socket.id) {
               await redis.del(`active_session:${accountId}`);
-              logger.info(`🔓 Sesión eliminada de Redis para account: ${accountId}`);
+              logger.debug(
+                `🔓 Sesión eliminada de Redis para account: ${accountId}`,
+              );
             }
           }
         } catch (err) {
