@@ -1,85 +1,118 @@
 import mongoose, { FilterQuery } from "mongoose";
+import * as Sentry from "@sentry/node";
 import Staff, { IStaff } from "../models/staff.model";
-import Account from "../models/account.model"; // TODO: To be removed, ensuring it doesn't break
 import Role from "../models/role.model";
-import accountService from "./account.service";
+import accountService, { OtlEmailPayload } from "./account.service";
 import auditService from "./audit.service";
 import { get, set, delPattern } from "../config/redis.config";
-import { AUDIT_MODULES } from "../constants/audit.constants";
-import socketIO from "../config/socket";
+import { AUDIT_ACTIONS, AUDIT_MODULES } from "../constants/audit.constants";
+import socketService from "./socket.service";
 import { buildAccentInsensitiveRegex } from "../utils/formatters";
+import { escapeRegex } from "../utils/regex";
+import { emailQueue } from "../queues/email.queue";
+import logger from "../config/logger.config";
+import { AppError } from "../errors/app-error";
+
+async function enqueueOtlEmailPostCommit(
+  staffId: string,
+  otlEmailPayload: OtlEmailPayload | null,
+): Promise<void> {
+  if (!otlEmailPayload) return;
+  try {
+    await emailQueue.add("sendOTL", otlEmailPayload);
+  } catch (emailErr: unknown) {
+    const message = emailErr instanceof Error ? emailErr.message : String(emailErr);
+    logger.error(
+      `[StaffService] Error al encolar correo OTL post-commit para staff ${staffId}: ${message}`,
+    );
+    Sentry.captureException(emailErr);
+  }
+}
 
 /**
  * Incorpora un nuevo miembro del personal o restaura uno eliminado lógicamente (Verificación de Reingreso).
  * Transaccionalmente crea una Cuenta si su Rol le otorga acceso al sistema.
  */
-async function onboardStaff(payload: Partial<IStaff>, reqRoleLevel: number, reqAccount: any) {
+async function onboardStaff(
+  payload: Partial<IStaff>,
+  reqRoleLevel: number,
+  reqAccount: any,
+) {
   const session = await mongoose.startSession();
   session.startTransaction();
 
-  try {
-    if (!payload.rut) throw new Error("RUT is required");
-    if (!payload.roleId) throw new Error("Role ID is required");
+  let staff: IStaff;
+  let otlEmailPayload: OtlEmailPayload | null = null;
 
-    // IDOR Check
-    const role = await Role.findById(payload.roleId).session(session);
-    if (!role) throw new Error("El rol especificado no existe");
+  try {
+    if (!payload.rut) throw new AppError(400, "RUT is required");
+    if (!payload.roleId) throw new AppError(400, "Role ID is required");
+
+    // IDOR Check + soft-delete filter
+    const role = await Role.findOne({
+      _id: payload.roleId,
+      deleted_at: null,
+    }).session(session);
+    if (!role) throw new AppError(404, "El rol especificado no existe");
 
     if (reqRoleLevel <= role.level) {
-      const error: any = new Error(
+      throw new AppError(
+        403,
         "No tienes permisos para crear o restaurar un usuario con jerarquía igual o superior a la tuya",
       );
-      error.statusCode = 403;
-      throw error;
     }
 
-    // 1. Verificación de Reingreso
-    let staff = await Staff.findOne({ rut: payload.rut }).session(session);
+    // 1. Verificación de Reingreso (sin filtro isDeleted para permitir restauración)
+    const existingStaff = await Staff.findOne({ rut: payload.rut }).session(session);
 
-    if (staff) {
-      if (!staff.isDeleted) {
-        throw new Error("El RUT ya existe en los registros de personal activo");
+    if (existingStaff) {
+      if (!existingStaff.isDeleted) {
+        throw new AppError(409, "El RUT ya existe en los registros de personal activo");
       }
       // Restaurar staff
-      Object.assign(staff, payload);
-      staff.isDeleted = false;
-      await staff.save({ session });
+      Object.assign(existingStaff, payload);
+      existingStaff.isDeleted = false;
+      await existingStaff.save({ session });
+      staff = existingStaff;
     } else {
       // Crear nuevo staff
       const [newStaff] = await Staff.create([payload], { session });
       staff = newStaff;
     }
 
-    // 2. Verificación de Rol para acceso al sistema
+    // 2. Verificación de Rol para acceso al sistema (sin I/O externo dentro de la transacción)
     if (role.hasSystemAccess) {
-      // Crear Cuenta
-      await accountService.createAccountForStaff(staff, session);
+      const accountResult = await accountService.createAccountForStaff(staff, session);
+      otlEmailPayload = accountResult.otlEmailPayload;
     }
 
     await session.commitTransaction();
-
-    await auditService.logAction(
-      "CREAR",
-      AUDIT_MODULES.FUNCIONARIOS,
-      reqAccount,
-      `Se creó al usuario RUT ${payload.rut} ${payload.firstName} ${payload.lastName}`,
-      payload,
-      staff._id as string
-    );
-
-    await delPattern("staff:*");
-    try {
-      const io = socketIO.getIO();
-      io.emit("staff:update", { action: "create", staff });
-    } catch (err) {}
-
-    return staff;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     session.endSession();
   }
+
+  // Operaciones post-commit aisladas fuera del bloque de transacción
+  const staffIdStr = staff._id.toString();
+  await enqueueOtlEmailPostCommit(staffIdStr, otlEmailPayload);
+
+  await auditService.logAction(
+    AUDIT_ACTIONS.CREAR,
+    AUDIT_MODULES.FUNCIONARIOS,
+    reqAccount,
+    `Se creó al usuario RUT ${payload.rut} ${payload.firstName} ${payload.lastName}`,
+    payload,
+    staffIdStr,
+  );
+
+  await delPattern("staff:*");
+  socketService.emitStaffUpdate("create", staffIdStr);
+
+  return staff;
 }
 
 /**
@@ -91,93 +124,114 @@ async function updateStaff(
   staffId: string,
   payload: Partial<IStaff>,
   reqRoleLevel: number,
-  reqAccount: any
+  reqAccount: any,
 ) {
   const session = await mongoose.startSession();
   session.startTransaction();
 
+  let staff: IStaff;
+  let original: Record<string, unknown>;
+  let otlEmailPayload: OtlEmailPayload | null = null;
+
   try {
-    const staff = await Staff.findById(staffId)
+    const foundStaff = await Staff.findOne({ _id: staffId, isDeleted: false })
       .session(session)
       .populate("roleId");
-    if (!staff) throw new Error("Staff no encontrado");
+    if (!foundStaff) throw new AppError(404, "Staff no encontrado");
 
-    const targetRole = staff.roleId as any;
+    const targetRole = foundStaff.roleId as unknown as {
+      _id: mongoose.Types.ObjectId;
+      level: number;
+      hasSystemAccess: boolean;
+    };
     if (reqRoleLevel <= targetRole.level) {
-      const error: any = new Error(
+      throw new AppError(
+        403,
         "No tienes permisos para modificar a un usuario con jerarquía igual o superior a la tuya",
       );
-      error.statusCode = 403;
-      throw error;
     }
+
+    original = foundStaff.toObject() as Record<string, unknown>;
 
     // Verificar si el Rol está siendo cambiado
     if (
       payload.roleId &&
-      payload.roleId.toString() !== staff.roleId._id.toString()
+      payload.roleId.toString() !== targetRole._id.toString()
     ) {
       const oldRole = targetRole;
-      const newRole = await Role.findById(payload.roleId).session(session);
+      const newRole = await Role.findOne({
+        _id: payload.roleId,
+        deleted_at: null,
+      }).session(session);
 
-      if (!newRole) throw new Error("Rol no encontrado");
+      if (!newRole) throw new AppError(404, "Rol no encontrado");
 
       if (reqRoleLevel <= newRole.level) {
-        const error: any = new Error(
+        throw new AppError(
+          403,
           "No tienes permisos para asignar un rol con jerarquía igual o superior a la tuya",
         );
-        error.statusCode = 403;
-        throw error;
       }
 
       // Verificar Promoción
       if (!oldRole.hasSystemAccess && newRole.hasSystemAccess) {
-        await accountService.createAccountForStaff(
-          Object.assign(staff, payload),
+        const mergedForAccount = {
+          _id: foundStaff._id,
+          rut: payload.rut ?? foundStaff.rut,
+          email: payload.email ?? foundStaff.email,
+          firstName: payload.firstName ?? foundStaff.firstName,
+        };
+        const accountResult = await accountService.createAccountForStaff(
+          mergedForAccount,
           session,
         );
+        otlEmailPayload = accountResult.otlEmailPayload;
       }
 
       // Verificar Degradación
       if (oldRole.hasSystemAccess && !newRole.hasSystemAccess) {
-        await accountService.revokeAccount(staff._id.toString(), session);
+        await accountService.revokeAccount(foundStaff._id.toString(), session);
       }
     }
 
     // Actualizar el documento staff
-    const original = staff.toObject();
-    Object.assign(staff, payload);
-    await staff.save({ session });
+    Object.assign(foundStaff, payload);
+    await foundStaff.save({ session });
+    staff = foundStaff;
 
     await session.commitTransaction();
-
-    const diff = auditService.generateDiff(original, staff.toObject(), "Staff");
-    const nombreUsuario = `${original.firstName} ${original.lastName}`;
-    const descripcion = diff
-      ? `Se modificó al usuario ${nombreUsuario} (Cambios detectados)`
-      : `Se modificó al usuario ${nombreUsuario} (Sin cambios detectados)`;
-
-    await auditService.logAction(
-      "MODIFICAR",
-      AUDIT_MODULES.FUNCIONARIOS,
-      reqAccount,
-      descripcion,
-      diff,
-      staffId
-    );
-
-    await delPattern("staff:*");
-    try {
-      const io = socketIO.getIO();
-      io.emit("staff:update", { action: "update", staffId });
-    } catch (err) {}
-
-    return staff;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     session.endSession();
   }
+
+  // Operaciones post-commit aisladas fuera del bloque de transacción
+  const staffIdStr = staff._id.toString();
+  await enqueueOtlEmailPostCommit(staffIdStr, otlEmailPayload);
+
+  const diff = auditService.generateDiff(original, staff.toObject(), "Staff");
+  const nombreUsuario = `${String(original.firstName ?? "")} ${String(original.lastName ?? "")}`;
+  const descripcion = diff
+    ? `Se modificó al usuario ${nombreUsuario} (Cambios detectados)`
+    : `Se modificó al usuario ${nombreUsuario} (Sin cambios detectados)`;
+
+  await auditService.logAction(
+    AUDIT_ACTIONS.MODIFICAR,
+    AUDIT_MODULES.FUNCIONARIOS,
+    reqAccount,
+    descripcion,
+    diff,
+    staffIdStr,
+  );
+
+  await delPattern("staff:*");
+  socketService.emitStaffUpdate("update", staffIdStr);
+
+  return staff;
 }
 
 /**
@@ -185,62 +239,70 @@ async function updateStaff(
  * Realiza un Soft Delete en Staff (isDeleted = true)
  * Realiza un Hard Delete en Account para revocar el acceso inmediatamente.
  */
-async function deleteStaff(staffId: string, reqRoleLevel: number, reqAccount: any) {
+async function deleteStaff(
+  staffId: string,
+  reqRoleLevel: number,
+  reqAccount: any,
+) {
   const session = await mongoose.startSession();
   session.startTransaction();
 
+  let staff: IStaff;
+  let original: Record<string, unknown>;
+
   try {
-    const staff = await Staff.findById(staffId)
+    const foundStaff = await Staff.findOne({ _id: staffId, isDeleted: false })
       .session(session)
       .populate("roleId");
-    if (!staff) throw new Error("Staff no encontrado");
+    if (!foundStaff) throw new AppError(404, "Staff no encontrado");
 
-    const targetRole = staff.roleId as any;
+    const targetRole = foundStaff.roleId as unknown as { level: number };
     if (reqRoleLevel <= targetRole.level) {
-      const error: any = new Error(
+      throw new AppError(
+        403,
         "No tienes permisos para eliminar a un usuario con jerarquía igual o superior a la tuya",
       );
-      error.statusCode = 403;
-      throw error;
     }
 
     // 1. Soft Delete Staff
-    const original = staff.toObject();
-    staff.isDeleted = true;
-    staff.isActive = false;
-    await staff.save({ session });
+    original = foundStaff.toObject() as Record<string, unknown>;
+    foundStaff.isDeleted = true;
+    foundStaff.isActive = false;
+    await foundStaff.save({ session });
 
     // 2. Hard Delete Account
-    await accountService.revokeAccount(staff._id.toString(), session);
+    await accountService.revokeAccount(foundStaff._id.toString(), session);
+    staff = foundStaff;
 
     await session.commitTransaction();
-
-    await auditService.logAction(
-      "ELIMINAR",
-      AUDIT_MODULES.FUNCIONARIOS,
-      reqAccount,
-      `Se eliminó al usuario RUT ${original.rut} ${original.firstName} ${original.lastName}`,
-      null,
-      staffId
-    );
-
-    await delPattern("staff:*");
-    try {
-      const io = socketIO.getIO();
-      io.emit("staff:update", { action: "delete", staffId });
-    } catch (err) {}
-
-    return staff;
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     session.endSession();
   }
+
+  // Operaciones post-commit aisladas fuera del bloque de transacción
+  const staffIdStr = staff._id.toString();
+  await auditService.logAction(
+    AUDIT_ACTIONS.ELIMINAR,
+    AUDIT_MODULES.FUNCIONARIOS,
+    reqAccount,
+    `Se eliminó al usuario RUT ${String(original.rut ?? "")} ${String(original.firstName ?? "")} ${String(original.lastName ?? "")}`,
+    null,
+    staffIdStr,
+  );
+
+  await delPattern("staff:*");
+  socketService.emitStaffUpdate("delete", staffIdStr);
+
+  return staff;
 }
 
 async function getStaffById(staffId: string) {
-  return await Staff.findById(staffId)
+  return await Staff.findOne({ _id: staffId, isDeleted: false })
     .populate("roleId")
     .populate("positionId")
     .lean();
@@ -275,7 +337,7 @@ async function getAllStaff(options: {
   if (search && search.trim().length > 0) {
     const terms = search.trim().split(/\s+/);
     const andConditions = terms.map((term) => {
-      let safeTerm = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let safeTerm = escapeRegex(term);
       safeTerm = buildAccentInsensitiveRegex(safeTerm);
       const regex = new RegExp("^" + safeTerm, "i");
       return {
@@ -289,10 +351,10 @@ async function getAllStaff(options: {
   }
 
   if (options.rut) {
-    const rawRut = options.rut.replace(/[^0-9kK]/gi, '');
+    const rawRut = options.rut.replace(/[^0-9kK]/gi, "");
     let regexStr = rawRut;
     if (rawRut.length > 1) {
-      regexStr = rawRut.slice(0, -1) + '-?' + rawRut.slice(-1);
+      regexStr = rawRut.slice(0, -1) + "-?" + rawRut.slice(-1);
     }
     query.rut = new RegExp("^" + regexStr, "i");
   }

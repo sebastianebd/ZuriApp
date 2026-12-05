@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import Account from '../models/account.model';
 import Staff, { IStaff } from '../models/staff.model';
 import logger from "../config/logger.config";
+import env from "../config/env.config";
 
 import { IRole } from "../models/role.model";
 
@@ -53,7 +54,7 @@ async function authMiddleware(
 
     const decoded = jwt.verify(
       token,
-      process.env.ACCESS_TOKEN_SECRET as string
+      env.ACCESS_TOKEN_SECRET
     ) as jwt.JwtPayload;
 
     if (!decoded || !decoded.id) {
@@ -75,7 +76,7 @@ async function authMiddleware(
 
     const staff = await Staff.findById(account.staffId).populate(['roleId', 'positionId']).exec();
     
-    if (!staff || staff.isDeleted) {
+    if (!staff || staff.isDeleted || !staff.isActive) {
       return res.status(401).json({
         success: false,
         message: "Cuenta de usuario inactiva o eliminada",
@@ -100,7 +101,7 @@ async function authMiddleware(
     next();
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
-      return res.status(403).json({
+      return res.status(401).json({
         success: false,
         message: "Token inválido o expirado",
       });

@@ -4,10 +4,13 @@ import jwt from "jsonwebtoken";
 import Account, { IAccount } from "../models/account.model";
 import Staff from "../models/staff.model";
 import { AppError } from "../errors/app-error";
-import socketConfig from "../config/socket";
+import socketService from "./socket.service";
 import redis from "../config/redis.config";
 import LoginHistory from "../models/login-history.model";
 import logger from "../config/logger.config";
+import env from "../config/env.config";
+import { maskRut } from "../utils/mask.util";
+
 export class AuthError extends Error {
   status: number;
   constructor(message: string = "Rut o contraseña incorrecta") {
@@ -27,13 +30,13 @@ export class ValidationError extends Error {
 }
 
 const generateAccessToken = (accountId: string) => {
-  return jwt.sign({ id: accountId }, process.env.ACCESS_TOKEN_SECRET as string, {
+  return jwt.sign({ id: accountId }, env.ACCESS_TOKEN_SECRET, {
     expiresIn: "1800s",
   });
 };
 
 const generateRefreshToken = (accountId: string) => {
-  return jwt.sign({ id: accountId }, process.env.REFRESH_TOKEN_SECRET as string, {
+  return jwt.sign({ id: accountId }, env.REFRESH_TOKEN_SECRET, {
     expiresIn: "1d",
   });
 };
@@ -55,59 +58,78 @@ async function login({
 
   const account = await Account.findOne({ rut }).select("+password").exec();
 
+  const safeRut = env.isLocal ? rut : maskRut(rut);
+
   if (!account) {
-    // Audit Log Failure:
-    // Logueamos intento fallido registrando "Usuario no encontrado" pero sin dar feedback específico
-    // al frontend para evitar enumeración de usuarios.
-    logger.warn(`[Login Failed] User not found for rut: ${rut}`);
+    logger.warn(`[Login Failed] User not found for rut: ${safeRut}`);
     throw new AuthError("Rut o contraseña incorrecta.");
   }
 
-  const match = await bcrypt.compare(password, account.password as string);
+  if (account.isActive !== true) {
+    logger.warn(`[Login Failed] Inactive account for rut: ${safeRut}`);
+    throw new AuthError("Cuenta de usuario inactiva o eliminada.");
+  }
+
+  if (!account.password) {
+    logger.warn(`[Login Failed] Account pending onboarding for rut: ${safeRut}`);
+    throw new AuthError("Cuenta de usuario inactiva o eliminada.");
+  }
+
+  const match = await bcrypt.compare(password, account.password);
   if (!match) {
-    // Seguridad: Registro de Fallo
     await LoginHistory.create({
       accountId: account._id,
       ip: ip || "Unknown",
       userAgent: userAgent || "Unknown",
       status: "FAILED",
     });
-    // Decisión de Diseño: Solo registramos historial para usuarios existentes para evitar
-    // llenar la BD con spam de intentos a RUTs aleatorios.
-    logger.warn(`[Login Failed] Password mismatch for rut: ${rut}`);
+    logger.warn(`[Login Failed] Password mismatch for rut: ${safeRut}`);
     throw new AuthError("Rut o contraseña incorrecta.");
   }
 
+  // Resolución de Staff y validación de estado y acceso al sistema
+  const staff = await Staff.findById(account.staffId)
+    .populate(["roleId", "positionId"])
+    .exec();
+
+  if (!staff || staff.isDeleted || staff.isActive === false) {
+    throw new AuthError("Cuenta de usuario inactiva o eliminada.");
+  }
+
+  const staffObj = staff.toObject();
+  const roleDoc = staffObj.roleId as unknown as {
+    code?: string;
+    level?: number;
+    permissions?: string[];
+    hasSystemAccess?: boolean;
+  } | null;
+
+  if (!roleDoc || roleDoc.hasSystemAccess !== true) {
+    throw new AppError(403, "Su rol actual no tiene acceso al sistema");
+  }
+
   // --- SINGLE SESSION ENFORCEMENT ---
-  // Política de Seguridad: Evitar logins concurrentes.
-  // Verificamos si existe una sesión activa en Redis antes de otorgar un nuevo token.
-  // Flag Feature: Permitimos deshabilitar esto en CI/Test para facilitar pruebas paralelas.
-  if (process.env.DISABLE_CONCURRENT_SESSION !== "true") {
-    const activeSession = await redis.get(`active_session:${account.staffId}`);
+  if (!env.DISABLE_CONCURRENT_SESSION) {
+    const sessionKey = `active_session:${account._id.toString()}`;
+    const activeSession = await redis.get(sessionKey);
 
     if (activeSession) {
-      const sessionData = JSON.parse(activeSession);
-      const io = socketConfig.getIO();
-
-      // Verificación de Conectividad Real:
-      // No basta con que este en Redis, verificamos si el Socket sigue vivo en el servidor.
-      const connectedSockets = io.sockets.sockets; // Map<string, Socket>
-      if (connectedSockets.has(sessionData.socket_id)) {
-        // Usuario conectado activamente -> Rechazar Login.
-        // Retornamos 409 Conflict para que el frontend pueda mostrar un mensaje específico ("Cuenta en uso").
+      const sessionData = JSON.parse(activeSession) as {
+        socket_id?: string;
+        device?: string;
+      };
+      const safeAccountRut = env.isLocal ? account.rut : maskRut(account.rut);
+      if (
+        sessionData.socket_id &&
+        socketService.isSocketConnected(sessionData.socket_id)
+      ) {
         logger.warn(
-          `[Security] Login bloqueado para rut ${account.rut}. Ya tiene sesión activa en ${sessionData.device}`,
+          `[Security] Login bloqueado para rut ${safeAccountRut}. Ya tiene sesión activa en ${sessionData.device}`,
         );
-
-        const error = new Error("Cuenta conectada");
-        (error as any).status = 409;
-        throw error;
+        throw new AppError(409, "Cuenta conectada");
       } else {
-        // Sesión Stale:
-        // El registro existía en Redis pero el socket ya no está.
-        // (Ej: Reinicio de servidor o desconexión no limpia). Limpiamos y permitimos proceder.
-        logger.info(`Limpiando sesión stale para rut ${account.rut}`);
-        await redis.del(`active_session:${account.staffId}`);
+        logger.info(`Limpiando sesión stale para rut ${safeAccountRut}`);
+        await redis.del(sessionKey);
       }
     }
   }
@@ -124,41 +146,28 @@ async function login({
   const accessToken = generateAccessToken(account._id.toString());
   const refreshToken = generateRefreshToken(account._id.toString());
 
-  // Seguridad Token:
-  // Almacenamos el refresh token hasheado en la base de datos (como si fuera una password)
-  // para prevenir robo de sesiones en caso de dump de base de datos.
   const hashedRefreshToken = await bcrypt.hash(refreshToken, 10);
 
   account.refresh_token = hashedRefreshToken;
   await account.save();
 
-  // Resolución de Permisos:
-  const staff = await Staff.findById(account.staffId).populate(["roleId", "positionId"]).exec();
+  const { roleId: _roleId, ...restStaff } = staffObj;
 
-  if (!staff) {
-    throw new AuthError("Personal asociado a la cuenta no encontrado.");
-  }
-
-  // Construcción del Payload de Staff con permisos del Rol
-  const staffObj = staff.toObject();
-  const roleDoc = staffObj.roleId as any;
-  const { roleId, ...restStaff } = staffObj;
-  
   const staffPayload = {
     ...restStaff,
     role: {
-      code: roleDoc?.code,
-      level: roleDoc?.level || 0,
-      permissions: roleDoc?.permissions || [],
-      hasSystemAccess: roleDoc?.hasSystemAccess || false
-    }
+      code: roleDoc.code,
+      level: roleDoc.level || 0,
+      permissions: roleDoc.permissions || [],
+      hasSystemAccess: roleDoc.hasSystemAccess || false,
+    },
   };
 
-  return { 
-    accessToken, 
-    refreshToken, 
-    account: { id: account._id, name: account.rut }, 
-    staff: staffPayload 
+  return {
+    accessToken,
+    refreshToken,
+    account: { id: account._id, name: account.rut },
+    staff: staffPayload,
   };
 }
 
@@ -172,31 +181,27 @@ async function getLoginHistory(accountId: string) {
 async function logout(refreshToken: string) {
   if (!refreshToken) return;
 
-  let decoded: any;
+  let decoded: jwt.JwtPayload;
   try {
-    decoded = jwt.verify(
-      refreshToken,
-      process.env.REFRESH_TOKEN_SECRET as string,
-      {
-        ignoreExpiration: true,
-      },
-    );
-  } catch (error) {
+    decoded = jwt.verify(refreshToken, env.REFRESH_TOKEN_SECRET, {
+      ignoreExpiration: true,
+    }) as jwt.JwtPayload;
+  } catch {
     return;
   }
 
-  const accountId = decoded?.id;
+  const accountId = decoded?.id as string | undefined;
   if (!accountId) return;
 
-  const account = await Account.findById(accountId).select("+refresh_token").exec();
+  const account = await Account.findById(accountId)
+    .select("+refresh_token")
+    .exec();
   if (!account || !account.refresh_token) return;
 
   const match = await bcrypt.compare(refreshToken, account.refresh_token);
 
   if (!match) return;
 
-  // Revocación de Sesión:
-  // Al hacer logout, limpiamos el refresh token de la BD, invalidando efectivamente la sesión persistente.
   account.refresh_token = undefined;
   await account.save();
 }
@@ -206,33 +211,53 @@ async function refresh(refreshToken: string) {
     throw new AuthError("Token de actualización no encontrado.");
   }
 
-  let decoded: any;
+  let decoded: jwt.JwtPayload;
   try {
     decoded = jwt.verify(
       refreshToken,
-      process.env.REFRESH_TOKEN_SECRET as string,
-    );
-  } catch (error) {
+      env.REFRESH_TOKEN_SECRET,
+    ) as jwt.JwtPayload;
+  } catch {
     throw new AuthError("Token de actualización inválido o expirado.");
   }
 
-  const accountId = decoded?.id;
+  const accountId = decoded?.id as string | undefined;
   if (!accountId) {
     throw new AuthError("Token de actualización inválido.");
   }
 
-  const account = await Account.findById(accountId).select("+refresh_token").exec();
+  const account = await Account.findById(accountId)
+    .select("+refresh_token")
+    .exec();
   if (!account || !account.refresh_token) {
     throw new AuthError("Sesión no válida o usuario no encontrado.");
   }
 
-  // Rotación/Verificación:
-  // Validamos contra el hash en BD. Esto permite invalidar tokens remotamente simplemente cambiando el hash en BD.
+  if (account.isActive !== true) {
+    throw new AuthError("Cuenta de usuario inactiva o eliminada.");
+  }
+
   const match = await bcrypt.compare(refreshToken, account.refresh_token);
   if (!match) {
     throw new AuthError(
       "Token de actualización no coincide. Re-autenticación requerida.",
     );
+  }
+
+  const staff = await Staff.findById(account.staffId)
+    .populate("roleId")
+    .exec();
+
+  if (!staff || staff.isDeleted || staff.isActive === false) {
+    throw new AuthError("Cuenta de usuario inactiva o eliminada.");
+  }
+
+  const roleDoc = staff.roleId as unknown as {
+    hasSystemAccess?: boolean;
+  } | null;
+
+  if (!roleDoc || roleDoc.hasSystemAccess !== true) {
+    throw new AppError(403, "Su rol actual no tiene acceso al sistema");
   }
 
   const accessToken = generateAccessToken(account._id.toString());
@@ -265,9 +290,14 @@ async function changePassword(
  * - rawToken: se envía en la URL del correo.
  * - hashedToken: solo este se guarda en la BD (protección ante brechas).
  */
-export async function generateResetToken(accountId: string): Promise<{ rawToken: string }> {
+export async function generateResetToken(
+  accountId: string,
+): Promise<{ rawToken: string }> {
   const rawToken = crypto.randomBytes(32).toString("hex");
-  const hashedToken = crypto.createHash("sha256").update(rawToken).digest("hex");
+  const hashedToken = crypto
+    .createHash("sha256")
+    .update(rawToken)
+    .digest("hex");
 
   await Account.findByIdAndUpdate(accountId, {
     $set: {
@@ -281,10 +311,12 @@ export async function generateResetToken(accountId: string): Promise<{ rawToken:
 
 /**
  * Valida un One-Time Link: hashea el token recibido de la URL y lo busca en la BD.
- * Solo es válido si existe y no ha expirado. El token se invalida al cambiar la clave (no al abrirlo).
  */
 export async function validateResetToken(rawToken: string): Promise<IAccount> {
-  const hashedToken = crypto.createHash("sha256").update(rawToken).digest("hex");
+  const hashedToken = crypto
+    .createHash("sha256")
+    .update(rawToken)
+    .digest("hex");
 
   const account = await Account.findOne({
     resetPasswordToken: hashedToken,
@@ -292,11 +324,61 @@ export async function validateResetToken(rawToken: string): Promise<IAccount> {
   });
 
   if (!account) {
-    throw new AppError(400, "El enlace de restablecimiento es inválido o ha expirado");
+    throw new AppError(
+      400,
+      "El enlace de restablecimiento es inválido o ha expirado",
+    );
   }
 
   return account;
 }
 
-export default { login, logout, refresh, changePassword, getLoginHistory };
+/**
+ * Consume un One-Time Link de forma atómica (previene race conditions / reuso concurrente).
+ * Hashea la nueva contraseña con bcrypt antes de actualizar, ya que findOneAndUpdate no ejecuta hooks pre-save.
+ */
+export async function resetPassword(
+  rawToken: string,
+  newPassword: string,
+): Promise<void> {
+  const hashedToken = crypto
+    .createHash("sha256")
+    .update(rawToken)
+    .digest("hex");
+  const hashedPassword = await bcrypt.hash(newPassword, 10);
+
+  const updatedAccount = await Account.findOneAndUpdate(
+    {
+      resetPasswordToken: hashedToken,
+      resetPasswordExpire: { $gt: new Date() },
+    },
+    {
+      $set: {
+        password: hashedPassword,
+        isActive: true,
+      },
+      $unset: {
+        resetPasswordToken: 1,
+        resetPasswordExpire: 1,
+      },
+    },
+    { new: true },
+  );
+
+  if (!updatedAccount) {
+    throw new AppError(
+      400,
+      "El enlace de restablecimiento es inválido o ha expirado",
+    );
+  }
+}
+
+export default {
+  login,
+  logout,
+  refresh,
+  changePassword,
+  getLoginHistory,
+  resetPassword,
+};
 

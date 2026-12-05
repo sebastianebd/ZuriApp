@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import request from "supertest";
 import app from "../../app";
 import authService from "../../services/auth.service";
+import logger from "../../config/logger.config";
+import { AppError } from "../../errors/app-error";
 
 // Mock del middleware de autenticación:
 // Necesario para pruebas que requieren un usuario ya logueado en `req.user` sin pasar por el proceso real de login.
@@ -178,6 +180,88 @@ describe("Auth Controller - Integration", () => {
       const response = await request(app).get("/api/auth/history");
 
       expect(response.status).toBe(200);
+    });
+  });
+
+  describe("PII Masking in Logs (!env.isLocal)", () => {
+    it("debería enmascarar account.name (RUT) en logs de login y logout cuando APP_ENV=staging", async () => {
+      const prevAppEnv = process.env.APP_ENV;
+      const prevClientUrl = process.env.CLIENT_URL;
+      process.env.APP_ENV = "staging";
+      process.env.CLIENT_URL = "https://staging.zuriapp.cl";
+      const loggerSpy = vi.spyOn(logger, "info");
+
+      try {
+        (authService.login as any).mockResolvedValue({
+          accessToken: "acc-token",
+          refreshToken: "ref-token",
+          account: { id: "1", name: "12345678-9" },
+          staff: { firstName: "Test", lastName: "Staff" },
+        });
+        (authService.logout as any).mockResolvedValue(undefined);
+
+        const loginRes = await request(app)
+          .post("/api/auth/login")
+          .send({ rut: "12345678-9", password: "password123" });
+        expect(loginRes.status).toBe(200);
+
+        const loginMessages = loggerSpy.mock.calls.map((c) => String(c[0]));
+        expect(loginMessages.some((m) => m.includes("...78-9"))).toBe(true);
+        expect(loginMessages.some((m) => m.includes("12345678-9"))).toBe(false);
+
+        loggerSpy.mockClear();
+
+        const logoutRes = await request(app)
+          .post("/api/auth/logout")
+          .set("Origin", "https://staging.zuriapp.cl")
+          .set("Cookie", ["refresh_token=some-token"]);
+        expect(logoutRes.status).toBe(204);
+
+        const logoutMessages = loggerSpy.mock.calls.map((c) => String(c[0]));
+        expect(logoutMessages.some((m) => m.includes("...5678"))).toBe(true);
+        expect(logoutMessages.some((m) => m.includes("12345678"))).toBe(false);
+      } finally {
+        if (prevAppEnv === undefined) {
+          delete process.env.APP_ENV;
+        } else {
+          process.env.APP_ENV = prevAppEnv;
+        }
+        if (prevClientUrl === undefined) {
+          delete process.env.CLIENT_URL;
+        } else {
+          process.env.CLIENT_URL = prevClientUrl;
+        }
+        loggerSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("POST /api/auth/reset-password", () => {
+    it("debería delegar a authService.resetPassword y retornar 200", async () => {
+      (authService.resetPassword as any).mockResolvedValue(undefined);
+
+      const response = await request(app)
+        .post("/api/auth/reset-password")
+        .send({ token: "valid-otl-token", password: "NewPassword1!" });
+
+      expect(response.status).toBe(200);
+      expect(authService.resetPassword).toHaveBeenCalledWith(
+        "valid-otl-token",
+        "NewPassword1!",
+      );
+    });
+
+    it("debería propagar 400 cuando authService.resetPassword lanza AppError(400)", async () => {
+      (authService.resetPassword as any).mockRejectedValue(
+        new AppError(400, "El enlace de restablecimiento es inválido o ha expirado"),
+      );
+
+      const response = await request(app)
+        .post("/api/auth/reset-password")
+        .send({ token: "used-token", password: "NewPassword1!" });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toMatch(/inválido o ha expirado/i);
     });
   });
 });

@@ -7,10 +7,10 @@ import authService, {
 } from "../../services/auth.service";
 import Account from "../../models/account.model";
 import Staff from "../../models/staff.model";
-import Role from "../../models/role.model";
 import LoginHistory from "../../models/login-history.model";
 import redis from "../../config/redis.config";
-import socketConfig from "../../config/socket";
+import socketService from "../../services/socket.service";
+import { AppError } from "../../errors/app-error";
 
 // Mock global de dependencias:
 vi.mock("bcrypt");
@@ -19,14 +19,47 @@ vi.mock("../../models/account.model");
 vi.mock("../../models/staff.model");
 vi.mock("../../models/role.model");
 vi.mock("../../models/login-history.model");
-vi.mock("../../config/socket");
-
+vi.mock("../../services/socket.service", () => ({
+  default: {
+    isSocketConnected: vi.fn(),
+  },
+}));
 
 describe("Auth Service - Unit Tests", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     delete process.env.DISABLE_CONCURRENT_SESSION;
+    process.env.ACCESS_TOKEN_SECRET = "test-access-secret";
+    process.env.REFRESH_TOKEN_SECRET = "test-refresh-secret";
   });
+
+  const makeValidStaff = (overrides: Record<string, any> = {}) => {
+    const { role: roleOverride, ...restOverrides } = overrides;
+    const mockRole = {
+      name: "ADMIN-TI",
+      level: 1,
+      code: "ADM",
+      hasSystemAccess: true,
+      permissions: ["users.view"],
+      ...(roleOverride || {}),
+    };
+    const staffBase = {
+      _id: "staff123",
+      firstName: "Test",
+      lastName: "User",
+      rut: "12345678-9",
+      isActive: true,
+      isDeleted: false,
+      roleId: mockRole,
+      ...restOverrides,
+    };
+    return {
+      ...staffBase,
+      toObject: function () {
+        return { ...staffBase };
+      },
+    };
+  };
 
   describe("login()", () => {
     const mockLoginData = {
@@ -42,32 +75,11 @@ describe("Auth Service - Unit Tests", () => {
         rut: "12345678-9",
         password: "hashedPassword",
         staffId: "staff123",
+        isActive: true,
         refresh_token: undefined,
         save: vi.fn().mockResolvedValue(true),
       };
-
-      const mockRole = {
-        name: "ADMIN-TI",
-        level: 1,
-        code: "ADM",
-      };
-
-      const mockStaff = {
-        _id: "staff123",
-        firstName: "Test",
-        lastName: "User",
-        rut: "12345678-9",
-        roleId: mockRole,
-        toObject: function () {
-          return {
-            _id: "staff123",
-            firstName: "Test",
-            lastName: "User",
-            rut: "12345678-9",
-            roleId: mockRole,
-          };
-        },
-      };
+      const mockStaff = makeValidStaff();
 
       (Account.findOne as any).mockReturnValue({
         select: vi.fn().mockReturnValue({
@@ -87,8 +99,6 @@ describe("Auth Service - Unit Tests", () => {
         .mockReturnValueOnce("accessToken")
         .mockReturnValueOnce("refreshToken");
       (LoginHistory.create as any).mockResolvedValue({});
-      
-      // Importante: Simular que no hay sesión activa en Redis.
       (redis.get as any).mockResolvedValue(null);
 
       const result = await authService.login(mockLoginData);
@@ -99,6 +109,7 @@ describe("Auth Service - Unit Tests", () => {
       expect(result).toHaveProperty("staff");
       expect(result.staff).toHaveProperty("role");
       expect((result.staff.role as any).level).toBe(1);
+      expect(redis.get).toHaveBeenCalledWith("active_session:acc123");
       expect(LoginHistory.create).toHaveBeenCalledWith(
         expect.objectContaining({ status: "SUCCESS" }),
       );
@@ -129,11 +140,81 @@ describe("Auth Service - Unit Tests", () => {
       await expect(authService.login(mockLoginData)).rejects.toThrow(AuthError);
     });
 
+    it("debería rechazar login con AuthError (401) si account.isActive === false", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        rut: "12345678-9",
+        password: "hashedPassword",
+        staffId: "staff123",
+        isActive: false,
+      };
+      (Account.findOne as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+
+      await expect(authService.login(mockLoginData)).rejects.toThrow(AuthError);
+    });
+
+    it("debería rechazar login con AuthError (401) si staff.isDeleted === true", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        rut: "12345678-9",
+        password: "hashedPassword",
+        staffId: "staff123",
+        isActive: true,
+        save: vi.fn().mockResolvedValue(true),
+      };
+      (Account.findOne as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+      (bcrypt.compare as any).mockResolvedValue(true);
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(makeValidStaff({ isDeleted: true })),
+        }),
+      });
+
+      await expect(authService.login(mockLoginData)).rejects.toThrow(AuthError);
+    });
+
+    it("debería rechazar login con AppError (403) si role.hasSystemAccess === false", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        rut: "12345678-9",
+        password: "hashedPassword",
+        staffId: "staff123",
+        isActive: true,
+        save: vi.fn().mockResolvedValue(true),
+      };
+      (Account.findOne as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+      (bcrypt.compare as any).mockResolvedValue(true);
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(
+            makeValidStaff({ role: { hasSystemAccess: false } }),
+          ),
+        }),
+      });
+
+      await expect(authService.login(mockLoginData)).rejects.toMatchObject({
+        status: 403,
+      });
+    });
+
     it("debería lanzar AuthError si la contraseña es incorrecta", async () => {
       const mockAccount = {
         _id: "acc123",
         rut: "12345678-9",
         password: "hashedPassword",
+        isActive: true,
       };
 
       (Account.findOne as any).mockReturnValue({
@@ -157,6 +238,7 @@ describe("Auth Service - Unit Tests", () => {
         rut: "12345678-9",
         password: "hashedPassword",
         staffId: "staff123",
+        isActive: true,
       };
 
       (Account.findOne as any).mockReturnValue({
@@ -164,22 +246,24 @@ describe("Auth Service - Unit Tests", () => {
           exec: vi.fn().mockResolvedValue(mockAccount),
         }),
       });
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(makeValidStaff()),
+        }),
+      });
 
       (bcrypt.compare as any).mockResolvedValue(true);
       (redis.get as any).mockResolvedValue(
         JSON.stringify({ socket_id: "socket123", device: "Chrome" }),
       );
+      (socketService.isSocketConnected as any).mockReturnValue(true);
 
-      // Simular que el socket asociado está realmente conectado.
-      const mockSocket = { id: "socket123" };
-      const mockSockets = new Map([["socket123", mockSocket]]);
-      (socketConfig.getIO as any).mockReturnValue({
-        sockets: { sockets: mockSockets },
+      await expect(authService.login(mockLoginData)).rejects.toMatchObject({
+        status: 409,
+        message: "Cuenta conectada",
       });
-
-      await expect(authService.login(mockLoginData)).rejects.toThrow(
-        "Cuenta conectada",
-      );
+      expect(redis.get).toHaveBeenCalledWith("active_session:acc123");
+      expect(socketService.isSocketConnected).toHaveBeenCalledWith("socket123");
     });
 
     it("debería permitir login si la sesión es 'stale' (socket desconectado)", async () => {
@@ -188,31 +272,10 @@ describe("Auth Service - Unit Tests", () => {
         rut: "12345678-9",
         password: "hashedPassword",
         staffId: "staff123",
+        isActive: true,
         save: vi.fn().mockResolvedValue(true),
       };
-      
-      const mockRole = {
-        name: "ADMIN-TI",
-        level: 1,
-        code: "ADM",
-      };
-
-      const mockStaff = {
-        _id: "staff123",
-        firstName: "Test",
-        lastName: "User",
-        rut: "12345678-9",
-        roleId: mockRole,
-        toObject: function () {
-          return {
-            _id: "staff123",
-            firstName: "Test",
-            lastName: "User",
-            rut: "12345678-9",
-            roleId: mockRole,
-          };
-        },
-      };
+      const mockStaff = makeValidStaff();
 
       (Account.findOne as any).mockReturnValue({
         select: vi.fn().mockReturnValue({
@@ -236,16 +299,13 @@ describe("Auth Service - Unit Tests", () => {
         JSON.stringify({ socket_id: "stale_socket", device: "Chrome" }),
       );
       (redis.del as any).mockResolvedValue(1);
-
-      const mockSockets = new Map(); // Vacío - socket no conectado
-      (socketConfig.getIO as any).mockReturnValue({
-        sockets: { sockets: mockSockets },
-      });
+      (socketService.isSocketConnected as any).mockReturnValue(false);
 
       const result = await authService.login(mockLoginData);
 
       expect(result).toHaveProperty("accessToken");
-      expect(redis.del).toHaveBeenCalledWith("active_session:staff123");
+      expect(socketService.isSocketConnected).toHaveBeenCalledWith("stale_socket");
+      expect(redis.del).toHaveBeenCalledWith("active_session:acc123");
     });
   });
 
@@ -253,6 +313,8 @@ describe("Auth Service - Unit Tests", () => {
     it("debería generar un nuevo access token con un refresh token válido", async () => {
       const mockAccount = {
         _id: "acc123",
+        staffId: "staff123",
+        isActive: true,
         refresh_token: "hashedRefreshToken",
       };
 
@@ -260,6 +322,11 @@ describe("Auth Service - Unit Tests", () => {
       (Account.findById as any).mockReturnValue({
         select: vi.fn().mockReturnValue({
           exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(makeValidStaff()),
         }),
       });
       (bcrypt.compare as any).mockResolvedValue(true);
@@ -274,6 +341,76 @@ describe("Auth Service - Unit Tests", () => {
         "validRefreshToken",
         process.env.REFRESH_TOKEN_SECRET,
       );
+    });
+
+    it("debería lanzar AuthError si account.isActive === false en refresh", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        staffId: "staff123",
+        isActive: false,
+        refresh_token: "hashedRefreshToken",
+      };
+
+      (jwt.verify as any).mockReturnValue({ id: "acc123" });
+      (Account.findById as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+
+      await expect(authService.refresh("validRefreshToken")).rejects.toThrow(AuthError);
+    });
+
+    it("debería lanzar AuthError si staff.isDeleted === true en refresh", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        staffId: "staff123",
+        isActive: true,
+        refresh_token: "hashedRefreshToken",
+      };
+
+      (jwt.verify as any).mockReturnValue({ id: "acc123" });
+      (Account.findById as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+      (bcrypt.compare as any).mockResolvedValue(true);
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(makeValidStaff({ isDeleted: true })),
+        }),
+      });
+
+      await expect(authService.refresh("validRefreshToken")).rejects.toThrow(AuthError);
+    });
+
+    it("debería lanzar AppError (403) si role.hasSystemAccess === false en refresh", async () => {
+      const mockAccount = {
+        _id: "acc123",
+        staffId: "staff123",
+        isActive: true,
+        refresh_token: "hashedRefreshToken",
+      };
+
+      (jwt.verify as any).mockReturnValue({ id: "acc123" });
+      (Account.findById as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(mockAccount),
+        }),
+      });
+      (bcrypt.compare as any).mockResolvedValue(true);
+      (Staff.findById as any).mockReturnValue({
+        populate: vi.fn().mockReturnValue({
+          exec: vi.fn().mockResolvedValue(
+            makeValidStaff({ role: { hasSystemAccess: false } }),
+          ),
+        }),
+      });
+
+      await expect(authService.refresh("validRefreshToken")).rejects.toMatchObject({
+        status: 403,
+      });
     });
 
     it("debería lanzar AuthError si falta el refresh token", async () => {
@@ -306,6 +443,8 @@ describe("Auth Service - Unit Tests", () => {
     it("debería lanzar AuthError si el refresh token no coincide con el hash almacenado", async () => {
       const mockAccount = {
         _id: "acc123",
+        staffId: "staff123",
+        isActive: true,
         refresh_token: "hashedRefreshToken",
       };
 
@@ -320,6 +459,44 @@ describe("Auth Service - Unit Tests", () => {
       await expect(authService.refresh("invalidToken")).rejects.toThrow(
         AuthError,
       );
+    });
+  });
+
+  describe("resetPassword()", () => {
+    it("debería consumir OTL atómicamente vía Account.findOneAndUpdate y rechazar un segundo uso con 400", async () => {
+      const cryptoLib = await import("crypto");
+      const rawToken = cryptoLib.randomBytes(32).toString("hex");
+      const hashedToken = cryptoLib.createHash("sha256").update(rawToken).digest("hex");
+
+      (bcrypt.hash as any).mockResolvedValue("$2b$10$hashedNewPass");
+      (Account.findOneAndUpdate as any)
+        .mockResolvedValueOnce({ _id: "acc123", isActive: true })
+        .mockResolvedValueOnce(null);
+
+      await authService.resetPassword(rawToken, "SecurePass1!");
+
+      expect(bcrypt.hash).toHaveBeenCalledWith("SecurePass1!", 10);
+      expect(Account.findOneAndUpdate).toHaveBeenCalledWith(
+        {
+          resetPasswordToken: hashedToken,
+          resetPasswordExpire: { $gt: expect.any(Date) },
+        },
+        {
+          $set: {
+            password: "$2b$10$hashedNewPass",
+            isActive: true,
+          },
+          $unset: {
+            resetPasswordToken: 1,
+            resetPasswordExpire: 1,
+          },
+        },
+        { new: true },
+      );
+
+      await expect(
+        authService.resetPassword(rawToken, "SecurePass2!"),
+      ).rejects.toThrow(AppError);
     });
   });
 
@@ -445,7 +622,7 @@ describe("Auth Service - Unit Tests", () => {
         expect.objectContaining({
           resetPasswordToken: hashedToken,
           resetPasswordExpire: expect.objectContaining({ $gt: expect.any(Date) }),
-        })
+        }),
       );
       expect(account).toMatchObject({ _id: "acc123" });
     });

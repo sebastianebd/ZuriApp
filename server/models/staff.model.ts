@@ -96,6 +96,7 @@ export const STAFF_AUDIT_FIELDS = [
   "lastName",
   "email",
   "phone",
+  "contractType",
   "isActive",
   "roleId",
   "positionId",
