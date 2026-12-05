@@ -104,14 +104,14 @@ const AlertSchema: Schema = new Schema(
 
 // 1. Idempotencia OPS-01 (Cobertura de Dotación)
 AlertSchema.index(
-  { serviceId: 1, ruleId: 1, date: 1, shiftSlot: 1, positionId: 1, status: 1 },
-  { partialFilterExpression: { ruleId: 'OPS-01', status: 'active' }, name: 'idx_idempotency_ops01' }
+  { serviceId: 1, ruleId: 1, date: 1, shiftSlot: 1, positionId: 1 },
+  { unique: true, partialFilterExpression: { ruleId: 'OPS-01', status: 'active' }, name: 'idx_idempotency_ops01' }
 );
 
 // 2. Idempotencia Individual (Normativas)
 AlertSchema.index(
-  { staffId: 1, ruleId: 1, date: 1, status: 1 },
-  { partialFilterExpression: { staffId: { $exists: true }, status: 'active' }, name: 'idx_idempotency_individual' }
+  { staffId: 1, ruleId: 1, date: 1 },
+  { unique: true, partialFilterExpression: { staffId: { $exists: true }, status: 'active' }, name: 'idx_idempotency_individual' }
 );
 
 // 3. Consulta Rápida por Servicio (Campana UI)

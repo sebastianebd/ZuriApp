@@ -1,5 +1,5 @@
 import { AlertCandidate, AlertRule, RuleContext } from './alert-rule.interface';
-import dayjs from 'dayjs';
+import { dayjs, toCalendarDateUtc } from '../../utils/date.util';
 
 export const ops01Rule: AlertRule = {
   id: 'OPS-01',
@@ -15,7 +15,7 @@ export const ops01Rule: AlertRule = {
     const toDateString = (d: any) => {
       if (!d) return '';
       if (typeof d === 'string') return d.split('T')[0];
-      return dayjs(d).toISOString().split('T')[0];
+      return dayjs.utc(d).format('YYYY-MM-DD');
     };
 
     // Mapear presentes por clave: `${date}_${slot}_${positionId}` -> count
@@ -28,13 +28,14 @@ export const ops01Rule: AlertRule = {
 
     const startStr = toDateString(context.dateRange.start);
     const endStr = toDateString(context.dateRange.end);
-    const startDate = dayjs(startStr);
-    const endDate = dayjs(endStr);
+    const startDate = dayjs.utc(startStr);
+    const endDate = dayjs.utc(endStr);
     const daysDiff = endDate.diff(startDate, 'day');
 
     for (let d = 0; d <= daysDiff; d++) {
       const currentDate = startDate.add(d, 'day');
       const dateStr = currentDate.format('YYYY-MM-DD');
+      const calendarDate = toCalendarDateUtc(dateStr);
 
       for (const item of dotacion) {
         const posId = (item.positionId?._id || item.positionId || '').toString();
@@ -52,7 +53,7 @@ export const ops01Rule: AlertRule = {
               severity: 'medium',
               category: 'operational',
               serviceId: context.serviceId,
-              date: currentDate.startOf('day').toDate(),
+              date: calendarDate,
               shiftSlot: 'DIA',
               positionId: posId,
               message: `Déficit de dotación diurna en ${posName}: ${actualDia} presente(s) vs ${item.minimo_dia} requerido(s) (${deficit} vacante(s)).`,
@@ -79,7 +80,7 @@ export const ops01Rule: AlertRule = {
               severity: 'medium',
               category: 'operational',
               serviceId: context.serviceId,
-              date: currentDate.startOf('day').toDate(),
+              date: calendarDate,
               shiftSlot: 'NOCHE',
               positionId: posId,
               message: `Déficit de dotación nocturna en ${posName}: ${actualNoche} presente(s) vs ${item.minimo_noche} requerido(s) (${deficit} vacante(s)).`,

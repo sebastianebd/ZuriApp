@@ -9,6 +9,13 @@ import {
 import authMiddleware, {
   requirePermission,
 } from "../../middleware/authentication.middleware";
+import { validateObjectId } from "../../middleware/validate-object-id.middleware";
+import { validateSchema } from "../../middleware/validate.middleware";
+import {
+  createServiceSchema,
+  updateServiceSchema,
+  updateServiceStaffingSchema,
+} from "../../schemas/service.schema";
 
 const router = Router();
 
@@ -19,12 +26,33 @@ router.use(authMiddleware);
 router.get("/", requirePermission("service.view"), getServices);
 
 // --- Gestión Administrativa ---
-router.post("/", requirePermission("service.create"), createService);
-router.put("/:id", requirePermission("service.update"), updateService);
-router.delete("/:id", requirePermission("service.delete"), deleteService);
+router.post(
+  "/",
+  requirePermission("service.create"),
+  validateSchema(createServiceSchema),
+  createService,
+);
+router.put(
+  "/:id",
+  requirePermission("service.update"),
+  validateObjectId(),
+  validateSchema(updateServiceSchema),
+  updateService,
+);
+router.delete(
+  "/:id",
+  requirePermission("service.delete"),
+  validateObjectId(),
+  deleteService,
+);
 
 // --- Dotación Mínima y Gobernanza Contextual ---
-router.patch("/:id/staffing", updateServiceStaffingHandler);
+router.patch(
+  "/:id/staffing",
+  requirePermission("shifts.view"),
+  validateObjectId(),
+  validateSchema(updateServiceStaffingSchema),
+  updateServiceStaffingHandler,
+);
 
 export default router;
-

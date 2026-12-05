@@ -1,5 +1,4 @@
 import mongoose from "mongoose";
-import dayjs from "dayjs";
 import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
 import isSameOrAfter from "dayjs/plugin/isSameOrAfter";
 import isoWeek from "dayjs/plugin/isoWeek";
@@ -19,6 +18,8 @@ import { norm02Rule } from "./alert-rules/norm-02.rule";
 import { norm03Rule } from "./alert-rules/norm-03.rule";
 import { ops01Rule } from "./alert-rules/ops-01.rule";
 import { ops02Rule } from "./alert-rules/ops-02.rule";
+import { calculateDayNightMetrics } from "./report.service";
+import { dayjs, nowInChile, toCalendarDateUtc, todayUtcDate } from "../utils/date.util";
 
 dayjs.extend(isSameOrBefore);
 dayjs.extend(isSameOrAfter);
@@ -101,7 +102,9 @@ export class AlertService {
       .populate("serviceId", "nombre")
       .populate("staffId", "firstName lastName rut")
       .populate("positionId", "name")
-      .sort({ created_at: -1 });
+      .sort({ created_at: -1 })
+      .limit(200)
+      .lean();
 
     const dtoList: AlertDTO[] = alerts.map((a: any) => {
       const staff = a.staffId as any;
@@ -145,26 +148,75 @@ export class AlertService {
     };
   }
 
+  private async assertAlertServiceAccess(
+    serviceId: string,
+    user?: { staffId?: string; isAdmin?: boolean },
+  ): Promise<void> {
+    if (user?.isAdmin) return;
+    if (!user?.staffId) {
+      throw new AppError(403, "No tiene permisos para gestionar alertas de este servicio");
+    }
+
+    const assignedServices = await Service.find({
+      $or: [
+        { jefe_servicio: user.staffId },
+        { supervisor: user.staffId },
+        { coordinadores: user.staffId },
+        { jefes_turno: user.staffId },
+      ],
+      deleted_at: null,
+      activo: true,
+    }).select("_id");
+
+    const hasAccess = assignedServices.some(
+      (s: any) => (s._id ? s._id.toString() : s.toString()) === serviceId,
+    );
+    if (!hasAccess) {
+      throw new AppError(403, "No tiene permisos para gestionar alertas de este servicio");
+    }
+  }
+
   /**
    * Marca una alerta como reconocida (acknowledged).
    */
-  async acknowledgeAlert(id: string, staffId: string): Promise<IAlert> {
-    const alert = await Alert.findById(id);
-    if (!alert) {
+  async acknowledgeAlert(
+    id: string,
+    userOrStaffId?: string | { staffId?: string; isAdmin?: boolean },
+  ): Promise<IAlert> {
+    const user =
+      typeof userOrStaffId === "string"
+        ? { staffId: userOrStaffId, isAdmin: true }
+        : userOrStaffId;
+
+    const existing = await Alert.findById(id);
+    if (!existing) {
       throw new AppError(404, "Alerta no encontrada");
     }
 
-    alert.status = "acknowledged";
-    alert.acknowledgedBy = staffId as any;
-    alert.acknowledgedAt = new Date();
-    await alert.save();
+    await this.assertAlertServiceAccess(existing.serviceId.toString(), user);
 
-    socketService.emitAlertAcknowledged(
-      alert.serviceId.toString(),
-      alert._id.toString(),
+    const updated = await Alert.findOneAndUpdate(
+      { _id: id },
+      {
+        $set: {
+          status: "acknowledged",
+          acknowledgedBy: user?.staffId ? (user.staffId as any) : undefined,
+          acknowledgedAt: new Date(),
+        },
+      },
+      { new: true },
     );
 
-    return alert;
+    if (!updated) {
+      throw new AppError(404, "Alerta no encontrada");
+    }
+
+    socketService.emitAlertAcknowledged(
+      updated.serviceId.toString(),
+      updated._id.toString(),
+    );
+
+    return updated;
   }
 
   /**
@@ -173,24 +225,42 @@ export class AlertService {
   async resolveAlert(
     id: string,
     resolutionNote: string,
-    staffId?: string,
+    userOrStaffId?: string | { staffId?: string; isAdmin?: boolean },
   ): Promise<IAlert> {
-    const alert = await Alert.findById(id);
-    if (!alert) {
+    const user =
+      typeof userOrStaffId === "string"
+        ? { staffId: userOrStaffId, isAdmin: true }
+        : userOrStaffId;
+
+    const existing = await Alert.findById(id);
+    if (!existing) {
       throw new AppError(404, "Alerta no encontrada");
     }
 
-    alert.status = "resolved";
-    alert.resolutionNote = resolutionNote;
-    alert.resolvedAt = new Date();
-    await alert.save();
+    await this.assertAlertServiceAccess(existing.serviceId.toString(), user);
 
-    socketService.emitAlertResolved(
-      alert.serviceId.toString(),
-      alert._id.toString(),
+    const updated = await Alert.findOneAndUpdate(
+      { _id: id },
+      {
+        $set: {
+          status: "resolved",
+          resolutionNote,
+          resolvedAt: new Date(),
+        },
+      },
+      { new: true },
     );
 
-    return alert;
+    if (!updated) {
+      throw new AppError(404, "Alerta no encontrada");
+    }
+
+    socketService.emitAlertResolved(
+      updated.serviceId.toString(),
+      updated._id.toString(),
+    );
+
+    return updated;
   }
 
   /**
@@ -286,6 +356,31 @@ export class AlertService {
     return result;
   }
 
+  private resolveShiftMetrics(
+    sigla: string,
+    entry?: string,
+    exit?: string,
+    siglaInfo?: any,
+  ): { entry: string; exit: string; hours: number; isNight: boolean } {
+    const resolvedEntry =
+      entry || siglaInfo?.turno_entrada || siglaInfo?.start || "08:00";
+    const resolvedExit =
+      exit || siglaInfo?.turno_salida || siglaInfo?.end || "20:00";
+    const metrics = calculateDayNightMetrics(resolvedEntry, resolvedExit);
+    const hours =
+      metrics.totalHours > 0 ? metrics.totalHours : siglaInfo?.hours || 12;
+    const isNight =
+      metrics.nightHours > metrics.dayHours ||
+      (metrics.nightHours > 0 && metrics.dayHours === 0) ||
+      (!entry &&
+        !exit &&
+        !siglaInfo?.turno_entrada &&
+        !siglaInfo?.start &&
+        sigla.trim().toUpperCase() === "N");
+
+    return { entry: resolvedEntry, exit: resolvedExit, hours, isNight };
+  }
+
   /**
    * Nivel 1: Evaluación quirúrgica en tiempo real para un funcionario (< 10ms).
    * Se ejecuta ante eventos de mutación en asignaciones, reemplazos o excepciones.
@@ -293,15 +388,16 @@ export class AlertService {
   async evaluateForStaff(
     staffId: string,
     serviceId: string,
-    targetDate: Date = new Date(),
+    targetDate: Date = nowInChile().toDate(),
   ): Promise<AlertCandidate[]> {
     const startTime = performance.now();
 
-    // Rango mínimo ±2 días y semana ISO completa para NORM-06
-    const weekStart = dayjs(targetDate).startOf("isoWeek");
-    const weekEnd = dayjs(targetDate).endOf("isoWeek");
-    const sub2 = dayjs(targetDate).subtract(2, "day").startOf("day");
-    const add2 = dayjs(targetDate).add(2, "day").endOf("day");
+    // Rango mínimo ±2 días y semana ISO completa para NORM-06 en calendario Chile/UTC
+    const targetUtc = dayjs.utc(nowInChile(targetDate).format("YYYY-MM-DD"));
+    const weekStart = targetUtc.startOf("isoWeek");
+    const weekEnd = targetUtc.endOf("isoWeek");
+    const sub2 = targetUtc.subtract(2, "day").startOf("day");
+    const add2 = targetUtc.add(2, "day").endOf("day");
 
     const start = sub2.isBefore(weekStart) ? sub2.toDate() : weekStart.toDate();
     const end = add2.isAfter(weekEnd) ? add2.toDate() : weekEnd.toDate();
@@ -319,7 +415,7 @@ export class AlertService {
         $or: [{ id_entrante: staffId }, { id_saliente: staffId }],
         fecha_inicio: { $lte: end },
         fecha_termino: { $gte: start },
-        status: { $in: ["PENDIENTE", "EN CURSO", "FINALIZADO"] },
+        status: { $in: ["PENDIENTE", "EN CURSO", "CONFIRMADO", "INTERRUMPIDO", "FINALIZADO"] },
       }).lean(),
       TurnSigla.find({ deleted_at: null }).lean(),
     ]);
@@ -340,15 +436,15 @@ export class AlertService {
 
     // Construir lista de turnos diarios consolidados
     const shifts: any[] = [];
-    const totalDays = dayjs(end).diff(dayjs(start), "day") + 1;
+    const totalDays = dayjs.utc(end).diff(dayjs.utc(start), "day") + 1;
 
     for (let i = 0; i < totalDays; i++) {
-      const currentDay = dayjs(start).add(i, "day");
+      const currentDay = dayjs.utc(start).add(i, "day");
       const dateStr = currentDay.format("YYYY-MM-DD");
 
       // 1. Verificar excepción de turno
       const exception = exceptions.find(
-        (e: any) => dayjs(e.date).format("YYYY-MM-DD") === dateStr,
+        (e: any) => dayjs.utc(e.date).format("YYYY-MM-DD") === dateStr,
       );
       if (exception) {
         const overrideSigla = exception.override_type;
@@ -361,20 +457,16 @@ export class AlertService {
         }
         const siglaInfo = siglaMap.get(overrideSigla);
         if (siglaInfo) {
-          const entry = siglaInfo.start || "08:00";
-          const exit = siglaInfo.end || "20:00";
-          const isNight =
-            overrideSigla.toUpperCase().includes("N") ||
-            (entry >= "19:00" && exit <= "09:00");
+          const resolved = this.resolveShiftMetrics(overrideSigla, undefined, undefined, siglaInfo);
           shifts.push({
             date: dateStr,
-            entry,
-            exit,
+            entry: resolved.entry,
+            exit: resolved.exit,
             sigla: overrideSigla,
             staffId,
             serviceId,
-            hours: siglaInfo.hours || 12,
-            isNight,
+            hours: resolved.hours,
+            isNight: resolved.isNight,
           });
           continue;
         }
@@ -385,8 +477,8 @@ export class AlertService {
       const isAbsent = replacements.some(
         (r: any) =>
           r.id_saliente?.toString() === staffId &&
-          dayjs(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
-          dayjs(r.fecha_termino).isSameOrAfter(currentDay, "day"),
+          dayjs.utc(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
+          dayjs.utc(r.fecha_termino).isSameOrAfter(currentDay, "day"),
       );
       if (isAbsent) {
         continue;
@@ -396,35 +488,48 @@ export class AlertService {
       const replacement = replacements.find(
         (r: any) =>
           r.id_entrante?.toString() === staffId &&
-          dayjs(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
-          dayjs(r.fecha_termino).isSameOrAfter(currentDay, "day"),
+          dayjs.utc(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
+          dayjs.utc(r.fecha_termino).isSameOrAfter(currentDay, "day"),
       );
 
       if (replacement) {
-        let entry = "08:00";
-        let exit = "20:00";
-        let sigla = replacement.tipo_turno || "L";
-        const siglaInfo = siglaMap.get(sigla);
+        const seq =
+          (replacement as any).snapshot_secuencia?.length
+            ? (replacement as any).snapshot_secuencia
+            : (replacement as any).turn_type_id?.secuencia;
 
-        if (siglaInfo) {
-          entry = siglaInfo.start || entry;
-          exit = siglaInfo.end || exit;
+        let sigla = replacement.tipo_turno || "L";
+        let seqEntry: string | undefined;
+        let seqExit: string | undefined;
+
+        if (Array.isArray(seq) && seq.length > 0) {
+          const diffDays = currentDay.diff(
+            dayjs.utc(dayjs.utc(replacement.fecha_inicio).format("YYYY-MM-DD")),
+            "day",
+          );
+          if (diffDays >= 0) {
+            const seqDay = seq[diffDays % seq.length];
+            if (seqDay.es_libre || seqDay.sigla === "X" || seqDay.sigla === "-") {
+              continue;
+            }
+            sigla = seqDay.sigla;
+            seqEntry = seqDay.turno_entrada || undefined;
+            seqExit = seqDay.turno_salida || undefined;
+          }
         }
 
-        const isNight =
-          sigla.toUpperCase().includes("N") ||
-          (entry >= "19:00" && exit <= "09:00");
-        const hours = siglaInfo?.hours || 12;
+        const siglaInfo = siglaMap.get(sigla);
+        const resolved = this.resolveShiftMetrics(sigla, seqEntry, seqExit, siglaInfo);
 
         shifts.push({
           date: dateStr,
-          entry,
-          exit,
+          entry: resolved.entry,
+          exit: resolved.exit,
           sigla,
           staffId,
           serviceId: replacement.servicio?.toString() || serviceId,
-          hours,
-          isNight,
+          hours: resolved.hours,
+          isNight: resolved.isNight,
         });
         continue;
       }
@@ -432,34 +537,37 @@ export class AlertService {
       // 3. Turno regular por asignación de ciclo
       const assignment = assignments.find(
         (a: any) =>
-          dayjs(a.start_date).isSameOrBefore(currentDay, "day") &&
-          (!a.end_date || dayjs(a.end_date).isSameOrAfter(currentDay, "day")),
+          dayjs.utc(a.start_date).isSameOrBefore(currentDay, "day") &&
+          (!a.end_date || dayjs.utc(a.end_date).isSameOrAfter(currentDay, "day")),
       );
 
       if (assignment && assignment.snapshot_secuencia?.length) {
-        const diffDays = currentDay.diff(dayjs(assignment.start_date).startOf("day"), "day");
+        const diffDays = currentDay.diff(
+          dayjs.utc(dayjs.utc(assignment.start_date).format("YYYY-MM-DD")),
+          "day",
+        );
         if (diffDays >= 0) {
           const seqIndex = diffDays % assignment.snapshot_secuencia.length;
           const seqDay = assignment.snapshot_secuencia[seqIndex];
 
           if (!seqDay.es_libre && seqDay.sigla !== "X" && seqDay.sigla !== "-") {
             const siglaInfo = siglaMap.get(seqDay.sigla);
-            const entry = seqDay.turno_entrada || siglaInfo?.start || "08:00";
-            const exit = seqDay.turno_salida || siglaInfo?.end || "20:00";
-            const isNight =
-              seqDay.sigla.toUpperCase().includes("N") ||
-              (entry >= "19:00" && exit <= "09:00");
-            const hours = siglaInfo?.hours || 12;
+            const resolved = this.resolveShiftMetrics(
+              seqDay.sigla,
+              seqDay.turno_entrada || undefined,
+              seqDay.turno_salida || undefined,
+              siglaInfo,
+            );
 
             shifts.push({
               date: dateStr,
-              entry,
-              exit,
+              entry: resolved.entry,
+              exit: resolved.exit,
               sigla: seqDay.sigla,
               staffId,
               serviceId: assignment.service?.toString() || serviceId,
-              hours,
-              isNight,
+              hours: resolved.hours,
+              isNight: resolved.isNight,
             });
           }
         }
@@ -494,27 +602,35 @@ export class AlertService {
     // Aplicar jerarquía de supresión y deduplicación (evita ráfaga/cascada de alertas)
     const candidates = this.suppressCascadingAlerts(rawCandidates);
 
-    // Persistencia idempotente de alertas activas
+    // Precarga en lote de alertas activas existentes en la ventana (elimina N+1)
+    const activeNormAlertsRaw = await Alert.find({
+      staffId,
+      ruleId: { $in: ["NORM-01", "NORM-02", "NORM-03", "OPS-02"] },
+      date: { $gte: start, $lte: end },
+      status: "active",
+    });
+    const activeNormAlerts = Array.isArray(activeNormAlertsRaw) ? activeNormAlertsRaw : [];
+    const activeKeySet = new Set(
+      activeNormAlerts.map(
+        (a: any) => `${a.ruleId}_${dayjs.utc(a.date).format("YYYY-MM-DD")}`,
+      ),
+    );
+
+    // Persistencia idempotente de alertas activas (índice único parcial + precarga)
     for (const candidate of candidates) {
       try {
-        const candidateDay = dayjs(candidate.date).startOf("day").toDate();
-        const nextDay = dayjs(candidateDay).add(1, "day").toDate();
+        const candidateDateStr = dayjs.utc(candidate.date).format("YYYY-MM-DD");
+        const candidateDay = toCalendarDateUtc(candidateDateStr);
+        const dedupKey = `${candidate.ruleId}_${candidateDateStr}`;
 
-        const existing = await Alert.findOne({
-          staffId: candidate.staffId,
-          ruleId: candidate.ruleId,
-          date: { $gte: candidateDay, $lt: nextDay },
-          status: "active",
-        });
-
-        if (!existing) {
+        if (!activeKeySet.has(dedupKey)) {
           const newAlert = await Alert.create({
             ...candidate,
             serviceId: candidate.serviceId || serviceId,
             date: candidateDay,
             status: "active",
           });
-
+          activeKeySet.add(dedupKey);
           socketService.emitAlertNew(serviceId, newAlert);
         }
       } catch (err: any) {
@@ -527,20 +643,15 @@ export class AlertService {
 
     // Auto-resolución de alertas normativas activas que dejaron de ser infracción en la ventana analizada
     try {
-      const activeNormAlerts = await Alert.find({
-        staffId,
-        ruleId: { $in: ["NORM-01", "NORM-02", "NORM-03"] },
-        date: { $gte: start, $lte: end },
-        status: "active",
-      });
-
-      if (Array.isArray(activeNormAlerts)) {
-        for (const activeAlert of activeNormAlerts) {
-        const alertDateStr = dayjs(activeAlert.date).format("YYYY-MM-DD");
+      for (const activeAlert of activeNormAlerts) {
+        if (!["NORM-01", "NORM-02", "NORM-03"].includes(activeAlert.ruleId)) {
+          continue;
+        }
+        const alertDateStr = dayjs.utc(activeAlert.date).format("YYYY-MM-DD");
         const stillViolated = candidates.some(
           (c) =>
             c.ruleId === activeAlert.ruleId &&
-            dayjs(c.date).format("YYYY-MM-DD") === alertDateStr,
+            dayjs.utc(c.date).format("YYYY-MM-DD") === alertDateStr,
         );
 
         if (!stillViolated) {
@@ -555,8 +666,7 @@ export class AlertService {
           );
         }
       }
-    }
-  } catch (err: any) {
+    } catch (err: any) {
       logger.warn(`[AlertService] Error en auto-resolución para staff ${staffId}: ${err.message}`);
     }
 
@@ -574,14 +684,22 @@ export class AlertService {
    */
   async evaluateAllDaily(): Promise<{ evaluatedServices: number; newAlerts: number; autoResolved: number }> {
     const startTime = performance.now();
-    const startDate = dayjs().startOf("day").toDate();
-    const endDate = dayjs().add(6, "day").endOf("day").toDate();
+    const startDate = todayUtcDate();
+    const endDate = dayjs.utc(startDate).add(6, "day").endOf("day").toDate();
 
-    const services = await Service.find({
-      activo: true,
-      deleted_at: null,
-      dotacion_minima: { $exists: true, $ne: [] },
-    }).populate("dotacion_minima.positionId", "name");
+    const [services, siglasDocs] = await Promise.all([
+      Service.find({
+        activo: true,
+        deleted_at: null,
+        dotacion_minima: { $exists: true, $ne: [] },
+      }).populate("dotacion_minima.positionId", "name"),
+      TurnSigla.find({ deleted_at: null })?.lean?.() ?? Promise.resolve([]),
+    ]);
+
+    const siglaMap = new Map<string, any>();
+    if (Array.isArray(siglasDocs)) {
+      siglasDocs.forEach((s: any) => siglaMap.set(s.sigla, s));
+    }
 
     let totalNew = 0;
     let totalAutoResolved = 0;
@@ -592,33 +710,49 @@ export class AlertService {
       if (dotacion.length === 0) continue;
 
       // Obtener asignaciones y reemplazos del servicio en la ventana de 7 días
-      const [assignments, replacements] = await Promise.all([
+      const [assignments, replacements, activeOpsAlertsRaw] = await Promise.all([
         TurnAssignmentModel.find({
           service: service._id,
           $or: [
             { start_date: { $lte: endDate }, end_date: { $gte: startDate } },
             { start_date: { $lte: endDate }, end_date: null },
           ],
-        }).populate("staffId", "positionId"),
+        }).populate({ path: "staffId", select: "positionId isDeleted", match: { isDeleted: false } }),
         Replacement.find({
           servicio: service._id,
           fecha_inicio: { $lte: endDate },
           fecha_termino: { $gte: startDate },
-          status: { $in: ["PENDIENTE", "EN CURSO"] },
-        }).populate("id_entrante", "positionId"),
+          status: { $in: ["PENDIENTE", "EN CURSO", "CONFIRMADO", "INTERRUMPIDO"] },
+        }).populate({ path: "id_entrante", select: "positionId isDeleted", match: { isDeleted: false } }),
+        Alert.find({
+          serviceId,
+          ruleId: "OPS-01",
+          date: { $gte: startDate, $lte: endDate },
+          status: "active",
+        }),
       ]);
+
+      const activeOpsAlerts = Array.isArray(activeOpsAlertsRaw) ? activeOpsAlertsRaw : [];
+      const activeOpsKeySet = new Set(
+        activeOpsAlerts.map((a: any) => {
+          const d = dayjs.utc(a.date).format("YYYY-MM-DD");
+          const p = a.positionId ? a.positionId.toString() : "";
+          return `${d}_${a.shiftSlot}_${p}`;
+        }),
+      );
 
       // Mapear conteo de personal presente efectivo por día, slot y cargo
       const dailyMap = new Map<string, number>();
 
-      const totalDays = dayjs(endDate).diff(dayjs(startDate), "day") + 1;
+      const totalDays = dayjs.utc(endDate).diff(dayjs.utc(startDate), "day") + 1;
       for (let d = 0; d < totalDays; d++) {
-        const currentDay = dayjs(startDate).add(d, "day");
+        const currentDay = dayjs.utc(startDate).add(d, "day");
         const dateStr = currentDay.format("YYYY-MM-DD");
 
         // 1. Asignaciones regulares activas (excluyendo si tienen reemplazo ausente)
         for (const a of assignments) {
           const staff = a.staffId as any;
+          if (!staff || staff.isDeleted === true) continue;
           const posId = staff?.positionId?.toString();
           if (!posId || !a.snapshot_secuencia?.length) continue;
 
@@ -626,17 +760,27 @@ export class AlertService {
           const isAbsent = replacements.some(
             (r: any) =>
               r.id_saliente?.toString() === staff._id?.toString() &&
-              dayjs(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
-              dayjs(r.fecha_termino).isSameOrAfter(currentDay, "day"),
+              dayjs.utc(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
+              dayjs.utc(r.fecha_termino).isSameOrAfter(currentDay, "day"),
           );
           if (isAbsent) continue;
 
-          const diffDays = currentDay.diff(dayjs(a.start_date).startOf("day"), "day");
+          const diffDays = currentDay.diff(
+            dayjs.utc(dayjs.utc(a.start_date).format("YYYY-MM-DD")),
+            "day",
+          );
           if (diffDays >= 0) {
             const seqIndex = diffDays % a.snapshot_secuencia.length;
             const seqDay = a.snapshot_secuencia[seqIndex];
             if (!seqDay.es_libre && seqDay.sigla !== "X" && seqDay.sigla !== "-") {
-              const slot = seqDay.sigla.toUpperCase().includes("N") ? "NOCHE" : "DIA";
+              const siglaInfo = siglaMap.get(seqDay.sigla);
+              const resolved = this.resolveShiftMetrics(
+                seqDay.sigla,
+                seqDay.turno_entrada || undefined,
+                seqDay.turno_salida || undefined,
+                siglaInfo,
+              );
+              const slot = resolved.isNight ? "NOCHE" : "DIA";
               const key = `${dateStr}_${slot}_${posId}`;
               dailyMap.set(key, (dailyMap.get(key) || 0) + 1);
             }
@@ -646,14 +790,38 @@ export class AlertService {
         // 2. Reemplazantes presentes
         for (const r of replacements) {
           const staff = (r as any).id_entrante as any;
+          if (!staff || staff.isDeleted === true) continue;
           const posId = staff?.positionId?.toString();
           if (!posId) continue;
 
           if (
-            dayjs(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
-            dayjs(r.fecha_termino).isSameOrAfter(currentDay, "day")
+            dayjs.utc(r.fecha_inicio).isSameOrBefore(currentDay, "day") &&
+            dayjs.utc(r.fecha_termino).isSameOrAfter(currentDay, "day")
           ) {
-            const slot = (r.tipo_turno || "").toUpperCase().includes("N") ? "NOCHE" : "DIA";
+            const seq = (r as any).snapshot_secuencia;
+            let sigla = r.tipo_turno || "L";
+            let seqEntry: string | undefined;
+            let seqExit: string | undefined;
+
+            if (Array.isArray(seq) && seq.length > 0) {
+              const diffDays = currentDay.diff(
+                dayjs.utc(dayjs.utc(r.fecha_inicio).format("YYYY-MM-DD")),
+                "day",
+              );
+              if (diffDays >= 0) {
+                const seqDay = seq[diffDays % seq.length];
+                if (seqDay.es_libre || seqDay.sigla === "X" || seqDay.sigla === "-") {
+                  continue;
+                }
+                sigla = seqDay.sigla;
+                seqEntry = seqDay.turno_entrada || undefined;
+                seqExit = seqDay.turno_salida || undefined;
+              }
+            }
+
+            const siglaInfo = siglaMap.get(sigla);
+            const resolved = this.resolveShiftMetrics(sigla, seqEntry, seqExit, siglaInfo);
+            const slot = resolved.isNight ? "NOCHE" : "DIA";
             const key = `${dateStr}_${slot}_${posId}`;
             dailyMap.set(key, (dailyMap.get(key) || 0) + 1);
           }
@@ -688,45 +856,33 @@ export class AlertService {
       const activeDeficitKeys = new Set<string>();
 
       for (const def of deficits) {
-        const dateStr = dayjs(def.date).format("YYYY-MM-DD");
+        const dateStr = dayjs.utc(def.date).format("YYYY-MM-DD");
         const key = `${dateStr}_${def.shiftSlot}_${def.positionId}`;
         activeDeficitKeys.add(key);
 
-        const candidateDay = dayjs(def.date).startOf("day").toDate();
-        const nextDay = dayjs(candidateDay).add(1, "day").toDate();
-
-        // Idempotencia: Verificar si ya existe alerta activa
-        const existing = await Alert.findOne({
-          serviceId,
-          ruleId: "OPS-01",
-          date: { $gte: candidateDay, $lt: nextDay },
-          shiftSlot: def.shiftSlot,
-          positionId: def.positionId,
-          status: "active",
-        });
-
-        if (!existing) {
-          const created = await Alert.create({
-            ...def,
-            serviceId,
-            date: candidateDay,
-            status: "active",
-          });
-          socketService.emitAlertNew(serviceId, created);
-          totalNew++;
+        if (!activeOpsKeySet.has(key)) {
+          try {
+            const candidateDay = toCalendarDateUtc(dateStr);
+            const created = await Alert.create({
+              ...def,
+              serviceId,
+              date: candidateDay,
+              status: "active",
+            });
+            activeOpsKeySet.add(key);
+            socketService.emitAlertNew(serviceId, created);
+            totalNew++;
+          } catch (err: any) {
+            if (err.code !== 11000) {
+              logger.warn(`[AlertService] Error guardando alerta OPS-01: ${err.message}`);
+            }
+          }
         }
       }
 
       // Auto-resolución de alertas OPS-01 cuyo déficit ya se cubrió
-      const activeOpsAlerts = await Alert.find({
-        serviceId,
-        ruleId: "OPS-01",
-        date: { $gte: startDate, $lte: endDate },
-        status: "active",
-      });
-
       for (const activeAlert of activeOpsAlerts) {
-        const dateStr = dayjs(activeAlert.date).format("YYYY-MM-DD");
+        const dateStr = dayjs.utc(activeAlert.date).format("YYYY-MM-DD");
         const posId = activeAlert.positionId ? activeAlert.positionId.toString() : "";
         const alertKey = `${dateStr}_${activeAlert.shiftSlot}_${posId}`;
 

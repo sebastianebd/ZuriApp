@@ -129,3 +129,19 @@ const ServiceSchema: Schema = new Schema(
 );
 
 export default mongoose.model<IService>("Service", ServiceSchema);
+
+export const SERVICE_AUDIT_FIELDS = [
+  "nombre",
+  "codigo",
+  "jefe_servicio",
+  "supervisor",
+  "coordinadores",
+  "jefes_turno",
+  "centro_costo",
+  "ubicacion",
+  "anexo",
+  "email",
+  "dotacion_minima",
+  "umbrales_cobertura",
+  "activo",
+];

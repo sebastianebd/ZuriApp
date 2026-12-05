@@ -53,5 +53,6 @@ export const TURN_SIGLA_AUDIT_FIELDS = [
   "turno_salida",
   "color",
   "nombre",
+  "descripcion",
   "activo",
 ];

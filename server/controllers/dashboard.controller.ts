@@ -1,43 +1,24 @@
-import { Request, Response } from "express";
-import dayjs from "dayjs";
+import { NextFunction, Response } from "express";
 import dashboardService from "../services/dashboard.service";
 import { AuthRequest } from "../middleware/authentication.middleware";
-import logger from "../config/logger.config";
+import { getChileMonthYear } from "../utils/date.util";
 
 export const getServiceKPIsHandler = async (
   req: AuthRequest,
   res: Response,
+  next: NextFunction,
 ) => {
   try {
     const { serviceId } = req.params;
-    if (!serviceId) {
-      return res.status(400).json({
-        success: false,
-        message: "El parámetro serviceId es requerido",
-      });
-    }
-
-    const currentDayjs = dayjs();
-    const month = req.query.month
-      ? parseInt(req.query.month as string, 10)
-      : currentDayjs.month() + 1;
-    const year = req.query.year
-      ? parseInt(req.query.year as string, 10)
-      : currentDayjs.year();
-
-    if (isNaN(month) || month < 1 || month > 12) {
-      return res.status(400).json({
-        success: false,
-        message: "El parámetro month debe ser un número entre 1 y 12",
-      });
-    }
-
-    if (isNaN(year) || year < 2020) {
-      return res.status(400).json({
-        success: false,
-        message: "El parámetro year debe ser un número mayor o igual a 2020",
-      });
-    }
+    const chileNow = getChileMonthYear();
+    const month =
+      req.query.month !== undefined
+        ? Number(req.query.month)
+        : chileNow.month;
+    const year =
+      req.query.year !== undefined
+        ? Number(req.query.year)
+        : chileNow.year;
 
     const accountStaffId = req.staff?._id?.toString();
     const staffRole = req.staff?.roleId;
@@ -56,12 +37,7 @@ export const getServiceKPIsHandler = async (
       success: true,
       data: kpis,
     });
-  } catch (error: any) {
-    logger.error(`[DashboardController] Error en getServiceKPIsHandler: ${error.message}`);
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      message: error.message || "Error interno al calcular KPIs del servicio",
-    });
+  } catch (error) {
+    next(error);
   }
 };

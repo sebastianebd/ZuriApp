@@ -1,4 +1,4 @@
-import dayjs from "dayjs";
+import { dayjs } from "../utils/date.util";
 import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
 import isSameOrAfter from "dayjs/plugin/isSameOrAfter";
 import mongoose from "mongoose";
@@ -259,6 +259,29 @@ export class DashboardService {
     }
   }
 
+  private computeCanEditStaffing(
+    service: {
+      jefe_servicio?: any;
+      supervisor?: any;
+      coordinadores?: any[];
+    } | null,
+    accountStaffId?: string,
+    staffRole?: { level?: number; permissions?: string[] },
+  ): boolean {
+    const isGlobalAdmin =
+      staffRole?.level === 100 ||
+      staffRole?.permissions?.includes("service.update");
+    const isLocalChief =
+      Boolean(accountStaffId && service) &&
+      (service!.jefe_servicio?.toString() === accountStaffId ||
+        service!.supervisor?.toString() === accountStaffId ||
+        service!.coordinadores?.some(
+          (c: any) => c.toString() === accountStaffId,
+        ));
+
+    return Boolean(isGlobalAdmin || isLocalChief);
+  }
+
   /**
    * Obtiene todos los KPIs del Dashboard por Servicio con soporte de Redis Cache
    */
@@ -280,20 +303,37 @@ export class DashboardService {
         logger.warn(`[DashboardService] Error eliminando clave en bypassCache: ${e}`);
       }
     } else {
-      // 1. Intentar recuperar desde Redis
+      // 1. Intentar recuperar desde Redis (sin envenenar canEditStaffing por usuario)
       try {
         const cached = await redisConfig.get(cacheKey);
         if (cached) {
           logger.info(`[DashboardService] Cache HIT para ${cacheKey}`);
-          return { ...cached, cached: true };
+          const serviceOwnership = Service.findOne
+            ? await Service.findOne({ _id: serviceId, deleted_at: null })
+                .select("jefe_servicio supervisor coordinadores")
+                .lean()
+            : null;
+          const canEditStaffing = this.computeCanEditStaffing(
+            serviceOwnership,
+            accountStaffId,
+            staffRole,
+          );
+          return {
+            ...cached,
+            service: {
+              ...(cached.service || {}),
+              canEditStaffing,
+            },
+            cached: true,
+          };
         }
       } catch (e) {
         logger.warn(`[DashboardService] Error leyendo Redis: ${e}`);
       }
     }
 
-    // 2. Fetch de Servicio
-    const service = await Service.findById(serviceId).populate(
+    // 2. Fetch de Servicio (excluye soft-deleted)
+    const service = await Service.findOne({ _id: serviceId, deleted_at: null }).populate(
       "dotacion_minima.positionId",
     );
     if (!service) {
@@ -301,29 +341,23 @@ export class DashboardService {
     }
 
     // Determinar si el usuario solicitante puede editar la dotación del servicio
-    const isGlobalAdmin =
-      staffRole?.level === 100 ||
-      staffRole?.permissions?.includes("service.update");
-    const isLocalChief =
-      accountStaffId &&
-      (service.jefe_servicio?.toString() === accountStaffId ||
-        service.supervisor?.toString() === accountStaffId ||
-        service.coordinadores?.some(
-          (c: any) => c.toString() === accountStaffId,
-        ));
+    const canEditStaffing = this.computeCanEditStaffing(
+      service,
+      accountStaffId,
+      staffRole,
+    );
 
-    const canEditStaffing = Boolean(isGlobalAdmin || isLocalChief);
-
-    // 3. Rangos de Fechas
-    const startDate = dayjs()
+    // 3. Rangos de Fechas en calendario UTC consistente
+    const startDate = dayjs
+      .utc()
       .year(year)
       .month(month - 1)
       .startOf("month");
     const endDate = startDate.endOf("month");
     const daysInMonth = endDate.date();
 
-    // 4. Catálogo de Siglas
-    const siglasDocs = await TurnSigla.find({});
+    // 4. Catálogo de Siglas (excluye soft-deleted)
+    const siglasDocs = await TurnSigla.find({ deleted_at: null });
     const siglaMap = new Map<
       string,
       {
@@ -400,7 +434,7 @@ export class DashboardService {
 
     const exceptionMap = new Map<string, any>();
     exceptions.forEach((e: any) => {
-      const dateStr = dayjs(e.date).format("YYYY-MM-DD");
+      const dateStr = dayjs.utc(e.date).format("YYYY-MM-DD");
       const key = `${e.assignment_id.toString()}_${dateStr}`;
       exceptionMap.set(key, e);
     });
@@ -432,10 +466,13 @@ export class DashboardService {
 
       for (let day = 1; day <= daysInMonth; day++) {
         const currentParamDate = startDate.date(day);
+        const assignStart = dayjs.utc(dayjs.utc(assign.start_date).format("YYYY-MM-DD"));
+        const assignEnd = assign.end_date
+          ? dayjs.utc(dayjs.utc(assign.end_date).format("YYYY-MM-DD")).endOf("day")
+          : null;
         const isWithin =
-          dayjs(assign.start_date).isSameOrBefore(currentParamDate, "day") &&
-          (!assign.end_date ||
-            dayjs(assign.end_date).isSameOrAfter(currentParamDate, "day"));
+          assignStart.isSameOrBefore(currentParamDate, "day") &&
+          (!assignEnd || assignEnd.isSameOrAfter(currentParamDate, "day"));
 
         if (!isWithin) continue;
 
@@ -443,10 +480,7 @@ export class DashboardService {
         let esLibre = false;
 
         if (seq.length > 0) {
-          const diff = currentParamDate.diff(
-            dayjs(assign.start_date).startOf("day"),
-            "day",
-          );
+          const diff = currentParamDate.diff(assignStart, "day");
           if (diff >= 0) {
             const patternDay = seq[diff % seq.length];
             sigla = patternDay.sigla.toUpperCase();
@@ -537,8 +571,8 @@ export class DashboardService {
       }
 
       // Conteo de jornadas efectivas dentro del mes
-      const repStart = dayjs(rep.fecha_inicio).startOf("day");
-      const repEnd = dayjs(rep.fecha_termino).endOf("day");
+      const repStart = dayjs.utc(dayjs.utc(rep.fecha_inicio).format("YYYY-MM-DD"));
+      const repEnd = dayjs.utc(dayjs.utc(rep.fecha_termino).format("YYYY-MM-DD")).endOf("day");
 
       const entrante = rep.id_entrante;
       const entrantePositionId =
@@ -675,8 +709,8 @@ export class DashboardService {
           coveragePercentage: prevCached.coverage?.overallPercentage ?? null,
         };
       }
-    } catch {
-      // Ignorar error de caché previa
+    } catch (e) {
+      logger.warn(`[DashboardService] Error leyendo caché previa en Redis: ${e}`);
     }
 
     const comparativeDeltas = this.calculateComparativeDeltas(
@@ -718,9 +752,16 @@ export class DashboardService {
       generatedAt: new Date().toISOString(),
     };
 
-    // Guardar en Redis con TTL de 24 horas (86400s)
+    // Guardar en Redis payload agnóstico al usuario con TTL de 24 horas (86400s)
     try {
-      await redisConfig.set(cacheKey, resultData, 86400);
+      const cacheableData: DashboardKPIResponse["data"] = {
+        ...resultData,
+        service: {
+          ...resultData.service,
+          canEditStaffing: false,
+        },
+      };
+      await redisConfig.set(cacheKey, cacheableData, 86400);
       logger.info(`[DashboardService] Guardado en caché Redis: ${cacheKey}`);
     } catch (e) {
       logger.warn(`[DashboardService] Error guardando en Redis: ${e}`);

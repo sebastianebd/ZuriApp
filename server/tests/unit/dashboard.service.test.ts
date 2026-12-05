@@ -41,8 +41,10 @@ vi.mock("../../models/replacement.model", () => ({
 }));
 
 vi.mock("../../models/service.model", () => ({
+  SERVICE_AUDIT_FIELDS: [],
   default: {
     findById: vi.fn(),
+    findOne: vi.fn(),
   },
 }));
 
@@ -226,6 +228,11 @@ describe("Dashboard Service - Unit Tests (TDD RED)", () => {
         summary: { totalReplacements: 5 },
       };
       (redisConfig.get as any).mockResolvedValue(cachedData);
+      (Service.findOne as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue(null),
+        }),
+      });
 
       const result = await dashboardService.getServiceKPIs(
         "service-123",
@@ -249,6 +256,36 @@ describe("Dashboard Service - Unit Tests (TDD RED)", () => {
       expect(socketService.emitDashboardInvalidated).toHaveBeenCalledWith(
         "service-123",
       );
+    });
+
+    it("NO debe envenenar caché: si admin pobló caché con canEditStaffing: true, usuario sin permisos recibe Cache HIT con canEditStaffing: false", async () => {
+      const cachedPayload = {
+        period: { month: 10, year: 2026 },
+        service: { id: "service-123", name: "UCI", canEditStaffing: true },
+        summary: { totalReplacements: 2, replacementRate: 1, scheduledShiftDays: 200, totalShiftsReplaced: 2 },
+      };
+      (redisConfig.get as any).mockResolvedValue(cachedPayload);
+      (Service as any).findOne = vi.fn().mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({
+            _id: "service-123",
+            jefe_servicio: "other-chief",
+            supervisor: "other-sup",
+            coordinadores: [],
+          }),
+        }),
+      });
+
+      const result = await dashboardService.getServiceKPIs(
+        "service-123",
+        10,
+        2026,
+        "staff-standard",
+        { level: 10, permissions: ["shifts.view"] },
+      );
+
+      expect(result.cached).toBe(true);
+      expect(result.service.canEditStaffing).toBe(false);
     });
   });
 });

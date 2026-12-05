@@ -66,8 +66,10 @@ vi.mock("../../services/dashboard.service", () => ({
 
 vi.mock("../../models/service.model", () => {
   return {
+    SERVICE_AUDIT_FIELDS: [],
     default: {
       findById: vi.fn(),
+      findOne: vi.fn(),
       findByIdAndUpdate: vi.fn(),
       find: vi.fn(),
     },
@@ -87,9 +89,10 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
 
   describe("GET /api/dashboard/:serviceId/kpis", () => {
     it("debería responder 200 OK con los KPIs calculados del servicio", async () => {
+      const srvUciId = "507f1f77bcf86cd799439001";
       const mockKPIs = {
         period: { month: 10, year: 2026 },
-        service: { id: "srv-uci", name: "UCI Adultos", canEditStaffing: true },
+        service: { id: srvUciId, name: "UCI Adultos", canEditStaffing: true },
         summary: {
           totalReplacements: 14,
           replacementRate: 4.8,
@@ -123,14 +126,14 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
 
       (dashboardService.getServiceKPIs as any).mockResolvedValue(mockKPIs);
 
-      const res = await request(app).get("/api/dashboard/srv-uci/kpis?month=10&year=2026");
+      const res = await request(app).get(`/api/dashboard/${srvUciId}/kpis?month=10&year=2026`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.data.summary.replacementRate).toBe(4.8);
       expect(res.body.data.coverage.status).toBe("optimal");
       expect(dashboardService.getServiceKPIs).toHaveBeenCalledWith(
-        "srv-uci",
+        srvUciId,
         10,
         2026,
         "staff-supervisor-1",
@@ -140,16 +143,17 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
     });
 
     it("debería pasar bypassCache=true a getServiceKPIs cuando req.query.refresh === 'true'", async () => {
+      const srvUciId = "507f1f77bcf86cd799439001";
       (dashboardService.getServiceKPIs as any).mockResolvedValue({
         summary: { replacementRate: 5 },
         coverage: { status: "optimal" },
       });
 
-      const res = await request(app).get("/api/dashboard/srv-uci/kpis?month=10&year=2026&refresh=true");
+      const res = await request(app).get(`/api/dashboard/${srvUciId}/kpis?month=10&year=2026&refresh=true`);
 
       expect(res.status).toBe(200);
       expect(dashboardService.getServiceKPIs).toHaveBeenCalledWith(
-        "srv-uci",
+        srvUciId,
         10,
         2026,
         "staff-supervisor-1",
@@ -164,7 +168,7 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
         roleId: { level: 1, permissions: [] },
       };
 
-      const res = await request(app).get("/api/dashboard/srv-uci/kpis");
+      const res = await request(app).get("/api/dashboard/507f1f77bcf86cd799439001/kpis");
 
       expect(res.status).toBe(403);
     });
@@ -172,8 +176,10 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
 
   describe("PATCH /api/services/:id/staffing - Contextual RBAC", () => {
     it("debería responder 200 OK y actualizar la dotación cuando el usuario es supervisor del servicio", async () => {
+      const srvId = "507f1f77bcf86cd799439011";
+      const posEnfId = "507f1f77bcf86cd799439099";
       const mockService: any = {
-        _id: "srv-1",
+        _id: srvId,
         nombre: "Medicina",
         supervisor: "staff-supervisor-1",
         coordinadores: [],
@@ -182,34 +188,36 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
         save: vi.fn().mockResolvedValue(true),
       };
 
-      (Service.findById as any).mockResolvedValue(mockService);
+      (Service.findOne as any).mockResolvedValue(mockService);
 
       const payload = {
         dotacion_minima: [
-          { positionId: "pos-enf", minimo_dia: 4, minimo_noche: 2 },
+          { positionId: posEnfId, minimo_dia: 4, minimo_noche: 2 },
         ],
         umbrales_cobertura: { verde: 92, amarillo: 82 },
       };
 
       const res = await request(app)
-        .patch("/api/services/srv-1/staffing")
+        .patch(`/api/services/${srvId}/staffing`)
         .send(payload);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(mockService.dotacion_minima).toEqual(payload.dotacion_minima);
       expect(mockService.umbrales_cobertura).toEqual(payload.umbrales_cobertura);
-      expect(dashboardService.invalidateDashboardCache).toHaveBeenCalledWith("srv-1");
+      expect(dashboardService.invalidateDashboardCache).toHaveBeenCalledWith(srvId);
     });
 
     it("debería responder 200 OK cuando el usuario es coordinador del servicio", async () => {
+      const srvId = "507f1f77bcf86cd799439011";
+      const posTensId = "507f1f77bcf86cd799439098";
       currentAuthUser = {
         _id: "staff-coord-1",
-        roleId: { level: 10, permissions: [] },
+        roleId: { level: 10, permissions: ["shifts.view"] },
       };
 
       const mockService: any = {
-        _id: "srv-1",
+        _id: srvId,
         nombre: "Medicina",
         supervisor: "other-supervisor",
         coordinadores: ["staff-coord-1"],
@@ -218,13 +226,13 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
         save: vi.fn().mockResolvedValue(true),
       };
 
-      (Service.findById as any).mockResolvedValue(mockService);
+      (Service.findOne as any).mockResolvedValue(mockService);
 
       const res = await request(app)
-        .patch("/api/services/srv-1/staffing")
+        .patch(`/api/services/${srvId}/staffing`)
         .send({
           dotacion_minima: [
-            { positionId: "pos-tens", minimo_dia: 3, minimo_noche: 2 },
+            { positionId: posTensId, minimo_dia: 3, minimo_noche: 2 },
           ],
         });
 
@@ -233,22 +241,23 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
     });
 
     it("debería responder 403 Forbidden cuando el usuario es funcionario ordinario ajeno a la jefatura/coordinación del servicio", async () => {
+      const srvId = "507f1f77bcf86cd799439011";
       currentAuthUser = {
         _id: "staff-otro-servicio",
-        roleId: { level: 10, permissions: [] }, // No es admin ni tiene service.update
+        roleId: { level: 10, permissions: ["shifts.view"] }, // No es admin ni tiene service.update
       };
 
       const mockService: any = {
-        _id: "srv-1",
+        _id: srvId,
         nombre: "Medicina",
         supervisor: "supervisor-1",
         coordinadores: ["coord-1"],
       };
 
-      (Service.findById as any).mockResolvedValue(mockService);
+      (Service.findOne as any).mockResolvedValue(mockService);
 
       const res = await request(app)
-        .patch("/api/services/srv-1/staffing")
+        .patch(`/api/services/${srvId}/staffing`)
         .send({
           umbrales_cobertura: { verde: 90, amarillo: 80 },
         });
@@ -259,13 +268,14 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
     });
 
     it("debería responder 200 OK cuando el usuario es SYS_ADMIN (level 100) aunque no pertenezca al servicio", async () => {
+      const srvId = "507f1f77bcf86cd799439011";
       currentAuthUser = {
         _id: "admin-global",
         roleId: { level: 100, permissions: ["*"] },
       };
 
       const mockService: any = {
-        _id: "srv-1",
+        _id: srvId,
         nombre: "Medicina",
         supervisor: "supervisor-1",
         coordinadores: [],
@@ -274,15 +284,24 @@ describe("Dashboard & Staffing Endpoints - Integration Tests (TDD RED)", () => {
         save: vi.fn().mockResolvedValue(true),
       };
 
-      (Service.findById as any).mockResolvedValue(mockService);
+      (Service.findOne as any).mockResolvedValue(mockService);
 
       const res = await request(app)
-        .patch("/api/services/srv-1/staffing")
+        .patch(`/api/services/${srvId}/staffing`)
         .send({
           umbrales_cobertura: { verde: 90, amarillo: 80 },
         });
 
       expect(res.status).toBe(200);
+    });
+  });
+
+  describe("Security: validateObjectId & Query Validation (G-06)", () => {
+    it("debería responder 400 Bad Request si GET /api/dashboard/not-an-id/kpis recibe un serviceId inválido", async () => {
+      const res = await request(app).get("/api/dashboard/not-an-id/kpis");
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
     });
   });
 });

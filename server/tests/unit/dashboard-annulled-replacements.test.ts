@@ -90,12 +90,11 @@ describe("Dashboard Service - Exclusión Estricta de Reemplazos Anulados (TDD RE
       secuencia: secuencia30,
     });
 
-    // 6. Crear Asignación de Turno (14 jornadas programadas en el mes)
-    const now = new Date();
-    const month = now.getMonth() + 1;
-    const year = now.getFullYear();
-    const startDate = new Date(year, month - 1, 1);
-    const endDate = new Date(year, month, 0);
+    // 6. Crear Asignación de Turno en un mes calendario fijo de 30 días en UTC (junio 2026)
+    const month = 6;
+    const year = 2026;
+    const startDate = new Date("2026-06-01T00:00:00.000Z");
+    const endDate = new Date("2026-06-30T23:59:59.999Z");
 
     await TurnAssignmentModel.create({
       staffId: staff._id,
@@ -119,8 +118,8 @@ describe("Dashboard Service - Exclusión Estricta de Reemplazos Anulados (TDD RE
       nombre_entrante: staff.firstName,
       apellido_entrante: staff.lastName,
       tipo_turno: "L",
-      fecha_inicio: new Date(year, month - 1, 2),
-      fecha_termino: new Date(year, month - 1, 4),
+      fecha_inicio: new Date("2026-06-02T00:00:00.000Z"),
+      fecha_termino: new Date("2026-06-04T00:00:00.000Z"),
       creado_por: staff._id,
       motivo: "LICENCIA_MEDICA",
       status: "ANULADO",
@@ -138,8 +137,8 @@ describe("Dashboard Service - Exclusión Estricta de Reemplazos Anulados (TDD RE
       nombre_entrante: staff.firstName,
       apellido_entrante: staff.lastName,
       tipo_turno: "L",
-      fecha_inicio: new Date(year, month - 1, 10),
-      fecha_termino: new Date(year, month - 1, 13),
+      fecha_inicio: new Date("2026-06-10T00:00:00.000Z"),
+      fecha_termino: new Date("2026-06-13T00:00:00.000Z"),
       creado_por: staff._id,
       motivo: "PERMISO_ADMINISTRATIVO",
       status: "ANULADO",

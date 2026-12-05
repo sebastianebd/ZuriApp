@@ -134,8 +134,11 @@ describe('AlertService - Lógica del Motor de Alertas (TDD)', () => {
       (Replacement.find as any).mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
       (ShiftExceptionModel.find as any).mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
 
-      // Ya existe alerta activa
-      (Alert.findOne as any).mockResolvedValue({ _id: 'existing-alert', status: 'active' });
+      // Ya existe alerta activa en la ventana
+      (Alert.find as any).mockResolvedValue([
+        { _id: 'existing-alert-1', ruleId: 'NORM-01', date: new Date('2026-10-02T00:00:00.000Z'), status: 'active', save: vi.fn() },
+        { _id: 'existing-alert-2', ruleId: 'NORM-01', date: new Date('2026-10-04T00:00:00.000Z'), status: 'active', save: vi.fn() },
+      ]);
 
       await alertService.evaluateForStaff(staffId, serviceId, new Date('2026-10-01'));
 
@@ -333,6 +336,82 @@ describe('AlertService - Lógica del Motor de Alertas (TDD)', () => {
       expect(existingOpsAlert.status).toBe('resolved');
       expect(existingOpsAlert.resolutionNote).toBe('Auto-resuelto: dotación cubierta');
       expect(socketService.emitAlertResolved).toHaveBeenCalledWith(serviceId, 'ops-alert-old');
+    });
+
+    it('reemplazo "CUARTO TURNO" con snapshot_secuencia diurna (sigla L, 08:00-20:00) NO debe clasificarse como noche ni disparar NORM-03', async () => {
+      (TurnSigla.find as any).mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          { sigla: 'L', turno_entrada: '08:00', turno_salida: '20:00' },
+          { sigla: 'N', turno_entrada: '20:00', turno_salida: '08:00' },
+        ]),
+      });
+
+      (TurnAssignmentModel.find as any).mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
+      (ShiftExceptionModel.find as any).mockReturnValue({ lean: vi.fn().mockResolvedValue([]) });
+
+      // Día 1: Reemplazo "CUARTO TURNO" con día 1 diurno (L 08:00-20:00)
+      // Día 2: Reemplazo con sigla L (08:00-20:00)
+      // Descanso entre 20:00 día 1 y 08:00 día 2 = 12h (legal).
+      // Antes, "CUARTO TURNO".includes("N") marcaba isNight=true y disparaba NORM-03 (<24h post-noche)!
+      (Replacement.find as any).mockReturnValue({
+        lean: vi.fn().mockResolvedValue([
+          {
+            _id: new mongoose.Types.ObjectId(),
+            id_entrante: staffId,
+            servicio: serviceId,
+            tipo_turno: 'CUARTO TURNO',
+            fecha_inicio: new Date('2026-10-01T00:00:00.000Z'),
+            fecha_termino: new Date('2026-10-01T00:00:00.000Z'),
+            status: 'CONFIRMADO',
+            snapshot_secuencia: [
+              { dia: 1, turno_entrada: '08:00', turno_salida: '20:00', es_libre: false, sigla: 'L' },
+            ],
+          },
+          {
+            _id: new mongoose.Types.ObjectId(),
+            id_entrante: staffId,
+            servicio: serviceId,
+            tipo_turno: 'L',
+            fecha_inicio: new Date('2026-10-02T00:00:00.000Z'),
+            fecha_termino: new Date('2026-10-02T00:00:00.000Z'),
+            status: 'CONFIRMADO',
+          },
+        ]),
+      });
+
+      (Alert.find as any).mockResolvedValue([]);
+      (Alert.findOne as any).mockResolvedValue(null);
+
+      const candidates = await alertService.evaluateForStaff(
+        staffId,
+        serviceId,
+        new Date('2026-10-01T12:00:00.000Z'),
+      );
+
+      expect(candidates.some((c) => c.ruleId === 'NORM-03')).toBe(false);
+    });
+
+    it('migración deduplicate-active-alerts.ts debe deduplicar alertas activas repetidas y ser idempotente', async () => {
+      const { deduplicateActiveAlerts } = await import('../../migrations/deduplicate-active-alerts');
+      const dupId1 = new mongoose.Types.ObjectId();
+      const dupId2 = new mongoose.Types.ObjectId();
+
+      (Alert as any).aggregate = vi
+        .fn()
+        .mockResolvedValueOnce([
+          { _id: { ruleId: 'OPS-01' }, ids: [dupId2, dupId1], count: 2 },
+        ])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([]); // Segunda pasada: 0 duplicados
+
+      (Alert as any).updateMany = vi.fn().mockResolvedValue({ modifiedCount: 1 });
+
+      const firstRun = await deduplicateActiveAlerts();
+      expect(firstRun.resolvedDuplicates).toBe(1);
+
+      const secondRun = await deduplicateActiveAlerts();
+      expect(secondRun.resolvedDuplicates).toBe(0);
     });
   });
 });
