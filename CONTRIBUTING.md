@@ -35,19 +35,26 @@ Nuestro pipeline de GitHub Actions se ejecuta automáticamente en cada Pull Requ
 - Que las dependencias se instalen correctamente.
 - Que todas las pruebas automatizadas pasen.
 
-Asegúrate de correr los tests localmente antes de hacer push:
+Asegúrate de correr los checks y tests localmente antes de hacer push:
 
 ```bash
 # Servidor
 cd server
-npm test
+npm run type-check
+npm run lint:check
+npm run build
+npm run test:run
 
 # Cliente
 cd client
-npm test
+npm run type-check
+npm run lint:check
+npm run build-only
+npm run test:run
 ```
 
 ## Variables de Entorno
 
-- `.env.development`: Pares llave-valor para desarrollo local (ignorado por git).
-- `.env.production`: Plantilla/Referencia para variables de producción.
+- `.env.example`: Plantilla versionada de variables de entorno requeridas y opcionales.
+- `.env`: Configuración local de desarrollo (ignorado por git; no commitear).
+- `server/config/env.config.ts`: Única fuente de lectura y validación de variables de entorno según `APP_ENV` (`local`, `staging`, `production`).

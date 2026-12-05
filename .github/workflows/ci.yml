@@ -31,10 +31,22 @@ jobs:
         run: |
           cd server
           npm ci
+      - name: Type-check Server
+        run: |
+          cd server
+          npm run type-check
+      - name: Lint Server
+        run: |
+          cd server
+          npm run lint:check
+      - name: Build Server
+        run: |
+          cd server
+          npm run build
       - name: Run Server Tests
         run: |
           cd server
-          npm test
+          npm run test:run
         env:
           CI: true
 
@@ -52,10 +64,22 @@ jobs:
         run: |
           cd client
           npm ci --legacy-peer-deps
+      - name: Type-check Client
+        run: |
+          cd client
+          npm run type-check
+      - name: Lint Client
+        run: |
+          cd client
+          npm run lint:check
+      - name: Build Client
+        run: |
+          cd client
+          npm run build-only
       - name: Run Client Tests
         run: |
           cd client
-          npm test
+          npm run test:run
         env:
           CI: true
 
