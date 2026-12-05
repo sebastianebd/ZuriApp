@@ -280,7 +280,7 @@ async function changePassword(
     throw new AuthError("La contraseña actual es incorrecta");
   }
 
-  account.password = newPass;
+  account.password = await bcrypt.hash(newPass, 10);
 
   await account.save();
 }

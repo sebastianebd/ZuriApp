@@ -13,7 +13,7 @@ vi.mock("../../middleware/authentication.middleware", () => ({
       _id: "507f1f77bcf86cd799439011",
       firstName: "TEST",
       lastName: "ADMIN",
-      rut: "12345678",
+      rut: "12345678-9",
       roleId: {
         code: "SYS_ADMIN",
         level: 100,
@@ -24,7 +24,8 @@ vi.mock("../../middleware/authentication.middleware", () => ({
     };
     req.account = {
       id: "507f1f77bcf86cd799439011",
-      name: "12345678",
+      rut: "12345678-9",
+      name: "TEST ADMIN",
     };
     next();
   },
@@ -184,7 +185,7 @@ describe("Auth Controller - Integration", () => {
   });
 
   describe("PII Masking in Logs (!env.isLocal)", () => {
-    it("debería enmascarar account.name (RUT) en logs de login y logout cuando APP_ENV=staging", async () => {
+    it("debería enmascarar el RUT en logs de login y logout (req.account.rut) cuando APP_ENV=staging", async () => {
       const prevAppEnv = process.env.APP_ENV;
       const prevClientUrl = process.env.CLIENT_URL;
       process.env.APP_ENV = "staging";
@@ -218,8 +219,8 @@ describe("Auth Controller - Integration", () => {
         expect(logoutRes.status).toBe(204);
 
         const logoutMessages = loggerSpy.mock.calls.map((c) => String(c[0]));
-        expect(logoutMessages.some((m) => m.includes("...5678"))).toBe(true);
-        expect(logoutMessages.some((m) => m.includes("12345678"))).toBe(false);
+        expect(logoutMessages.some((m) => m.includes("...78-9"))).toBe(true);
+        expect(logoutMessages.some((m) => m.includes("12345678-9"))).toBe(false);
       } finally {
         if (prevAppEnv === undefined) {
           delete process.env.APP_ENV;
@@ -230,6 +231,32 @@ describe("Auth Controller - Integration", () => {
           delete process.env.CLIENT_URL;
         } else {
           process.env.CLIENT_URL = prevClientUrl;
+        }
+        loggerSpy.mockRestore();
+      }
+    });
+
+    it("debería loguear req.account.rut sin enmascarar en logout cuando APP_ENV=local", async () => {
+      const prevAppEnv = process.env.APP_ENV;
+      process.env.APP_ENV = "local";
+      const loggerSpy = vi.spyOn(logger, "info");
+
+      try {
+        vi.mocked(authService.logout).mockResolvedValue(undefined);
+
+        const logoutRes = await request(app)
+          .post("/api/auth/logout")
+          .set("Cookie", ["refresh_token=some-token"]);
+        expect(logoutRes.status).toBe(204);
+
+        const logoutMessages = loggerSpy.mock.calls.map((c) => String(c[0]));
+        expect(logoutMessages.some((m) => m.includes("12345678-9"))).toBe(true);
+        expect(logoutMessages.some((m) => m.includes("...78-9"))).toBe(false);
+      } finally {
+        if (prevAppEnv === undefined) {
+          delete process.env.APP_ENV;
+        } else {
+          process.env.APP_ENV = prevAppEnv;
         }
         loggerSpy.mockRestore();
       }

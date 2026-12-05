@@ -528,21 +528,41 @@ describe("Auth Service - Unit Tests", () => {
   });
 
   describe("changePassword()", () => {
-    it("debería actualizar contraseña cuando la actual es correcta", async () => {
+    it("debería hashear con bcrypt y persistir la nueva contraseña cuando la actual es correcta", async () => {
+      const actualBcrypt = await vi.importActual<typeof import("bcrypt")>("bcrypt");
+      const oldPassword = "OldPassword1!";
+      const newPassword = "NewPassword2!";
+      const oldHash = await actualBcrypt.hash(oldPassword, 10);
+
       const mockAccount = {
         _id: "acc123",
-        password: "oldHashedPassword",
+        password: oldHash,
         save: vi.fn().mockResolvedValue(true),
       };
 
       (Account.findById as any).mockReturnValue({
         select: vi.fn().mockResolvedValue(mockAccount),
       });
-      (bcrypt.compare as any).mockResolvedValue(true);
+      vi.mocked(bcrypt.compare).mockImplementationOnce(
+        ((data: string | Buffer, encrypted: string) =>
+          actualBcrypt.compare(data, encrypted)) as typeof bcrypt.compare,
+      );
+      vi.mocked(bcrypt.hash).mockImplementationOnce(
+        ((data: string | Buffer, saltOrRounds: string | number) =>
+          actualBcrypt.hash(data, saltOrRounds)) as typeof bcrypt.hash,
+      );
 
-      await authService.changePassword("acc123", "oldPassword", "newPassword");
+      await authService.changePassword("acc123", oldPassword, newPassword);
 
-      expect(mockAccount.password).toBe("newPassword");
+      expect(bcrypt.hash).toHaveBeenCalledWith(newPassword, 10);
+      expect(mockAccount.password).not.toBe(newPassword);
+      expect(mockAccount.password).toMatch(/^\$2[aby]\$10\$/);
+      await expect(
+        actualBcrypt.compare(newPassword, mockAccount.password),
+      ).resolves.toBe(true);
+      await expect(
+        actualBcrypt.compare(oldPassword, mockAccount.password),
+      ).resolves.toBe(false);
       expect(mockAccount.save).toHaveBeenCalled();
     });
 

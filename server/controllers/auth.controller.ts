@@ -47,8 +47,8 @@ async function logout(req: AuthRequest, res: Response) {
 
     if (req.staff) {
       const safeLogoutRut = env.isLocal
-        ? req.account?.name
-        : maskRut(req.account?.name);
+        ? req.account?.rut
+        : maskRut(req.account?.rut);
       logger.info(
         `👋 Logout realizado: User ${safeLogoutRut} ${req.staff.firstName} ${req.staff.lastName}`,
       );
