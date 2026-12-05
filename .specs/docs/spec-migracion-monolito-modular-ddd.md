@@ -246,7 +246,7 @@ Cada uno de los archivos existentes en el backend tiene un destino exacto asigna
 | `server/config/redis.config.ts` | `server/src/shared/config/redis.config.ts` | Cliente ioredis y helpers get/set |
 | `server/config/bullmq-connection.ts` | `server/src/shared/config/bullmq-connection.ts` | Conexión común para colas BullMQ |
 | `server/config/socket.ts` | `server/src/shared/config/socket.ts` | Inicialización de Socket.io |
-| `server/config/s3.client.ts` | `server/src/shared/config/s3.client.ts` | Cliente AWS S3 / MinIO |
+| `server/config/s3.client.ts` | `server/src/shared/config/s3.client.ts` | Cliente AWS S3 / RustFS |
 | `server/config/logger.config.ts` | `server/src/shared/config/logger.config.ts` | Configuración Winston |
 | `server/config/env.config.ts` | `server/src/shared/config/env.config.ts` | Variables de entorno tipadas |
 | `server/config/cors.config.ts` | `server/src/shared/config/cors.config.ts` | Configuración CORS |
