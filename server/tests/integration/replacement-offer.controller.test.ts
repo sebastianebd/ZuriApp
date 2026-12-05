@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import request from 'supertest';
+import mongoose from 'mongoose';
 import app from '../../app';
 import ReplacementOffer from '../../models/replacement-offer.model';
 import Replacement from '../../models/replacement.model';
 import Staff from '../../models/staff.model';
 import Alert from '../../models/alert.model';
+import Period from '../../models/period.model';
 import socketService from '../../services/socket.service';
 import { replacementOfferQueue } from '../../queues/replacement-offer.queue';
 import jwt from 'jsonwebtoken';
@@ -13,6 +15,7 @@ import ReplacementOfferService from '../../services/replacement-offer.service';
 import AvailabilityService from '../../services/availability.service';
 
 vi.mock('../../services/availability.service', () => ({
+  EXCLUDED_REPLACEMENT_STATUSES: ['ANULADO', 'CANCELADO', 'RECHAZADO'],
   default: {
     scoreOfferApplicants: vi.fn(),
     getTopEligibleCandidates: vi.fn(),
@@ -25,55 +28,67 @@ vi.mock('../../services/availability.service', () => ({
   },
 }));
 
+vi.mock('../../services/dashboard.service', () => ({
+  default: {
+    invalidateDashboardCache: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+
+vi.mock('../../services/alert.service', () => ({
+  default: {
+    evaluateForStaff: vi.fn().mockResolvedValue([]),
+  },
+}));
+
 // Mock authentication middleware (Jefatura Desktop)
 vi.mock('../../middleware/authentication.middleware', () => ({
-  default: (req: any, res: any, next: any) => {
+  default: (req: any, _res: any, next: any) => {
     req.staff = { _id: '507f1f77bcf86cd799439001', firstName: 'Jefa', lastName: 'Servicio', roleId: { level: 50 } };
     req.account = { id: '507f1f77bcf86cd799439001', name: 'Jefa Servicio' };
     next();
   },
-  requirePermission: () => (req: any, res: any, next: any) => next(),
+  requirePermission: () => (_req: any, _res: any, next: any) => next(),
 }));
 
 // Mock Models
-vi.mock('../../models/replacement-offer.model', () => {
-  return {
-    default: {
-      find: vi.fn(),
-      findById: vi.fn(),
-      findOne: vi.fn(),
-      create: vi.fn(),
-      findByIdAndUpdate: vi.fn(),
-      findOneAndUpdate: vi.fn(),
-    },
-  };
-});
+vi.mock('../../models/period.model', () => ({
+  default: {
+    findOne: vi.fn().mockResolvedValue(null),
+  },
+}));
 
-vi.mock('../../models/replacement.model', () => {
-  return {
-    REPLACEMENT_AUDIT_FIELDS: [],
-    AusenciaSalienteMotivo: {
-      LICENCIA_MEDICA: 'LICENCIA_MEDICA',
-      PRE_POST_NATAL: 'PRE_POST_NATAL',
-    },
-    default: {
-      find: vi.fn(),
-      findById: vi.fn(),
-      create: vi.fn(),
-    },
-  };
-});
+vi.mock('../../models/replacement-offer.model', () => ({
+  default: {
+    find: vi.fn(),
+    findById: vi.fn(),
+    findOne: vi.fn(),
+    create: vi.fn(),
+    findByIdAndUpdate: vi.fn(),
+    findOneAndUpdate: vi.fn(),
+  },
+}));
 
-vi.mock('../../models/staff.model', () => {
-  return {
-    STAFF_AUDIT_FIELDS: ['rut', 'firstName', 'lastName', 'email', 'phone', 'isActive', 'roleId', 'positionId'],
-    default: {
-      find: vi.fn(),
-      findById: vi.fn(),
-      findOne: vi.fn(),
-    },
-  };
-});
+vi.mock('../../models/replacement.model', () => ({
+  REPLACEMENT_AUDIT_FIELDS: [],
+  AusenciaSalienteMotivo: {
+    LICENCIA_MEDICA: 'LICENCIA_MEDICA',
+    PRE_POST_NATAL: 'PRE_POST_NATAL',
+  },
+  default: {
+    find: vi.fn(),
+    findById: vi.fn(),
+    create: vi.fn(),
+  },
+}));
+
+vi.mock('../../models/staff.model', () => ({
+  STAFF_AUDIT_FIELDS: ['rut', 'firstName', 'lastName', 'email', 'phone', 'isActive', 'roleId', 'positionId'],
+  default: {
+    find: vi.fn(),
+    findById: vi.fn(),
+    findOne: vi.fn(),
+  },
+}));
 
 vi.mock('../../models/service.model', () => ({
   default: {
@@ -85,32 +100,35 @@ vi.mock('../../models/service.model', () => ({
   },
 }));
 
-vi.mock('../../models/alert.model', () => {
-  return {
-    default: {
-      create: vi.fn(),
-      find: vi.fn(),
-      findOne: vi.fn(),
-    },
-  };
-});
+vi.mock('../../models/alert.model', () => ({
+  default: {
+    create: vi.fn(),
+    find: vi.fn(),
+    findOne: vi.fn(),
+  },
+}));
 
 vi.mock('../../models/turn-type.model', () => ({
   default: {
     find: vi.fn().mockReturnValue({
       lean: vi.fn().mockResolvedValue([]),
     }),
-    findOne: vi.fn().mockResolvedValue({
-      _id: '507f1f77bcf86cd799439033',
-      nombre: '4TO_TURNO',
-      toObject: () => ({
-        secuencia: [
-          { dia: 1, sigla: 'L', turno_entrada: '08:00', turno_salida: '20:00', es_libre: false },
-          { dia: 2, sigla: 'N', turno_entrada: '20:00', turno_salida: '08:00', es_libre: false },
-          { dia: 3, sigla: 'X', turno_entrada: null, turno_salida: null, es_libre: true },
-          { dia: 4, sigla: 'X', turno_entrada: null, turno_salida: null, es_libre: true },
-        ],
-      }),
+    findOne: vi.fn().mockImplementation(() => {
+      const doc = {
+        _id: '507f1f77bcf86cd799439033',
+        nombre: '4TO_TURNO',
+        toObject: () => ({
+          secuencia: [
+            { dia: 1, sigla: 'L', turno_entrada: '08:00', turno_salida: '20:00', es_libre: false },
+            { dia: 2, sigla: 'N', turno_entrada: '20:00', turno_salida: '08:00', es_libre: false },
+            { dia: 3, sigla: 'X', turno_entrada: null, turno_salida: null, es_libre: true },
+            { dia: 4, sigla: 'X', turno_entrada: null, turno_salida: null, es_libre: true },
+          ],
+        }),
+      };
+      const p: any = Promise.resolve(doc);
+      p.session = vi.fn().mockResolvedValue(doc);
+      return p;
     }),
   },
   TURN_TYPE_AUDIT_FIELDS: [],
@@ -120,13 +138,11 @@ vi.mock('@bull-board/api', () => ({
   createBullBoard: vi.fn(),
 }));
 
-vi.mock('@bull-board/api/bullMQAdapter', () => {
-  return {
-    BullMQAdapter: class {
-      setFormatter() {}
-    },
-  };
-});
+vi.mock('@bull-board/api/bullMQAdapter', () => ({
+  BullMQAdapter: class {
+    setFormatter() {}
+  },
+}));
 
 vi.mock('../../queues/replacement-offer.queue', () => ({
   REPLACEMENT_OFFER_QUEUE: 'replacement-offer-queue',
@@ -143,6 +159,7 @@ vi.mock('../../services/socket.service', () => ({
     emitTurnUpdate: vi.fn(),
     emitHistoryUpdate: vi.fn(),
     emitAlertNew: vi.fn(),
+    emitAlertResolved: vi.fn(),
     emitOfferCreated: vi.fn(),
     emitOfferApplied: vi.fn(),
     emitOfferWithdrawnConflict: vi.fn(),
@@ -152,7 +169,17 @@ vi.mock('../../services/socket.service', () => ({
   emitAlertNew: vi.fn(),
 }));
 
-describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', () => {
+const chainable = <T,>(value: T) => {
+  const p: any = Promise.resolve(value);
+  p.populate = vi.fn().mockReturnValue(p);
+  p.sort = vi.fn().mockReturnValue(p);
+  p.select = vi.fn().mockReturnValue(p);
+  p.session = vi.fn().mockReturnValue(p);
+  p.lean = vi.fn().mockResolvedValue(value);
+  return p;
+};
+
+describe('Replacement Offer Controller - Integration & Cascade Flow', () => {
   const mockJefaId = '507f1f77bcf86cd799439001';
   const mockServiceId = '507f1f77bcf86cd799439022';
   const mockPositionId = '507f1f77bcf86cd799439044';
@@ -181,19 +208,21 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
     { expiresIn: '30d' }
   )}`;
 
-  const createStaffQueryMock = (staffObj: any) => {
-    const p: any = Promise.resolve(staffObj);
-    p.populate = vi.fn().mockResolvedValue(staffObj);
-    return p;
-  };
-
   beforeEach(() => {
     vi.clearAllMocks();
-    (Staff.findById as any).mockImplementation(() => createStaffQueryMock(mockHonorarioStaff));
+    (Period.findOne as any).mockResolvedValue(null);
+    (Staff.findById as any).mockImplementation(() => chainable(mockHonorarioStaff));
+    (Staff.findOne as any).mockImplementation(() => chainable(mockHonorarioStaff));
+    vi.spyOn(mongoose, 'startSession').mockResolvedValue({
+      withTransaction: vi.fn(async (cb: () => Promise<void>) => {
+        await cb();
+      }),
+      endSession: vi.fn().mockResolvedValue(undefined),
+    } as any);
   });
 
   describe('POST /api/replacement-offers (Creación y Encolado Delayed Job)', () => {
-    it('crea la convocatoria y encola el delayed job en BullMQ con delay exacto hasta expiresAt', async () => {
+    it('crea la convocatoria y encola el delayed job en BullMQ con delay exacto y jobId idempotente', async () => {
       const futureExpiration = new Date(Date.now() + 7200000); // 2 horas
       const payload = {
         serviceId: mockServiceId,
@@ -225,12 +254,13 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.body.success).toBe(true);
       expect(response.body.data).toHaveProperty('id', mockOfferId);
 
-      // Verificamos que se encola en BullMQ con delay
+      // Verificamos que se encola en BullMQ con delay y jobId idempotente (F-06)
       expect(replacementOfferQueue.add).toHaveBeenCalledWith(
         'expireOffer',
         { offerId: mockOfferId },
         expect.objectContaining({
           delay: expect.any(Number),
+          jobId: `expire-offer-${mockOfferId}`,
         })
       );
     });
@@ -254,32 +284,37 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         status: 'open',
         applicants: [
           { staffId: mockHonorarioId, status: 'pending' },
-          { staffId: 'other_staff_2', status: 'pending' },
+          { staffId: '507f1f77bcf86cd799439066', status: 'pending' },
         ],
         save: vi.fn().mockResolvedValue(true),
       };
 
-      // Otra oferta donde mockHonorarioId está postulado que colisiona (mismo día noche)
       const mockConflictingOffer = {
         _id: '507f1f77bcf86cd799439099',
-        serviceId: 'srv_otro',
+        serviceId: '507f1f77bcf86cd799439023',
         fecha_inicio: new Date('2026-10-05T20:00:00.000Z'),
         fecha_termino: new Date('2026-10-06T08:00:00.000Z'),
         status: 'open',
-        applicants: [
-          { staffId: mockHonorarioId, status: 'pending' },
-        ],
+        applicants: [{ staffId: mockHonorarioId, status: 'pending' }],
         save: vi.fn().mockResolvedValue(true),
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockAwardingOffer);
-      (ReplacementOffer.find as any).mockResolvedValue([mockConflictingOffer]);
-      (Staff.findById as any).mockResolvedValue(mockHonorarioStaff);
-      (Replacement.create as any).mockResolvedValue({
-        _id: 'rep_new_1',
-        id_negocio: 'REP-2026-001',
-        id_entrante: mockHonorarioId,
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockAwardingOffer));
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async () => {
+        mockAwardingOffer.status = 'filled';
+        return mockAwardingOffer;
       });
+      (ReplacementOffer.find as any).mockReturnValue(chainable([mockConflictingOffer]));
+      (Staff.findOne as any).mockReturnValue(chainable(mockHonorarioStaff));
+      (Replacement.create as any).mockResolvedValue([
+        {
+          _id: '507f1f77bcf86cd7994390aa',
+          id_negocio: 'REP-2026-9088',
+          id_entrante: mockHonorarioId,
+          servicio: mockServiceId,
+          fecha_inicio: mockAwardingOffer.fecha_inicio,
+        },
+      ]);
 
       const response = await request(app)
         .post(`/api/replacement-offers/${mockOfferId}/award`)
@@ -288,27 +323,32 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.status).toBe(200);
       expect(response.body.success).toBe(true);
 
-      // Verificamos que Replacement.create recibe todos los campos obligatorios del esquema y un status válido
+      // Verificamos que Replacement.create recibe array + { session } con campos obligatorios
       expect(Replacement.create).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id_saliente: mockSalienteId,
-          rut_saliente: '11.222.333-4',
-          nombre_saliente: 'Maria',
-          apellido_saliente: 'Saliente',
-          id_entrante: expect.anything(),
-          rut_entrante: mockHonorarioStaff.rut,
-          nombre_entrante: mockHonorarioStaff.firstName,
-          apellido_entrante: mockHonorarioStaff.lastName,
-          status: expect.stringMatching(/^(PENDIENTE|EN CURSO)$/),
-        })
+        [
+          expect.objectContaining({
+            id_saliente: mockSalienteId,
+            rut_saliente: '11.222.333-4',
+            nombre_saliente: 'Maria',
+            apellido_saliente: 'Saliente',
+            id_entrante: expect.anything(),
+            rut_entrante: mockHonorarioStaff.rut,
+            nombre_entrante: mockHonorarioStaff.firstName,
+            apellido_entrante: mockHonorarioStaff.lastName,
+            status: expect.stringMatching(/^(PENDIENTE|EN CURSO)$/),
+          }),
+        ],
+        expect.objectContaining({ session: expect.anything() })
       );
 
-      // Verificamos que la oferta ganadora queda filled
       expect(mockAwardingOffer.status).toBe('filled');
-      expect(mockAwardingOffer.applicants.find((a: any) => a.staffId === mockHonorarioId)?.status).toBe('selected');
+      expect(
+        mockAwardingOffer.applicants.find((a: any) => a.staffId === mockHonorarioId)?.status
+      ).toBe('selected');
 
-      // Verificamos retiro en cascada en la otra oferta
-      expect(mockConflictingOffer.applicants.find((a: any) => a.staffId === mockHonorarioId)?.status).toBe('withdrawn_conflict');
+      expect(
+        mockConflictingOffer.applicants.find((a: any) => a.staffId === mockHonorarioId)?.status
+      ).toBe('withdrawn_conflict');
       expect(mockConflictingOffer.save).toHaveBeenCalled();
     });
   });
@@ -323,7 +363,7 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
           tipo_turno: '4TO_TURNO',
           fecha_inicio: new Date('2026-10-05'),
           fecha_termino: new Date('2026-10-07'),
-          expiresAt: new Date('2026-10-04'),
+          expiresAt: new Date(Date.now() + 86400_000),
           status: 'open',
           motivo: 'LICENCIA_MEDICA_GRAVE_CONFIDENCIAL',
           rut_saliente: '11.222.333-4',
@@ -332,9 +372,7 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         },
       ];
 
-      (ReplacementOffer.find as any).mockReturnValue({
-        populate: vi.fn().mockResolvedValue(mockOffers),
-      });
+      (ReplacementOffer.find as any).mockReturnValue(chainable(mockOffers));
 
       const response = await request(app)
         .get('/api/replacement-offers/open')
@@ -344,11 +382,11 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.body.success).toBe(true);
       expect(response.body.data.length).toBe(1);
 
-      // Confidencialidad hospitalaria estricta
       const offerItem = response.body.data[0];
       expect(offerItem).not.toHaveProperty('motivo');
       expect(offerItem).not.toHaveProperty('rut_saliente');
       expect(offerItem).not.toHaveProperty('nombre_saliente');
+      expect(offerItem).not.toHaveProperty('id_saliente');
     });
   });
 
@@ -360,16 +398,24 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         positionId: mockPositionId,
         fecha_inicio: new Date('2026-10-05T08:00:00.000Z'),
         fecha_termino: new Date('2026-10-05T20:00:00.000Z'),
+        expiresAt: new Date(Date.now() + 86400_000),
         tipo_turno: '4TO_TURNO',
         status: 'open',
         applicants: [] as any[],
-        save: vi.fn().mockResolvedValue(true),
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
-      (Replacement.find as any).mockResolvedValue([]); // No tiene reemplazos previos
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockOffer));
+      (Replacement.find as any).mockReturnValue(chainable([]));
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async () => {
+        mockOffer.applicants.push({
+          staffId: new mongoose.Types.ObjectId(mockHonorarioId),
+          appliedAt: new Date(),
+          status: 'pending',
+        });
+        return mockOffer;
+      });
       (Alert.create as any).mockResolvedValue({
-        _id: 'alert-ops-05',
+        _id: '507f1f77bcf86cd7994390bb',
         ruleId: 'OPS-05',
         created_at: new Date(),
         message: 'Nuevo postulante a la bolsa de reemplazos',
@@ -385,7 +431,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(mockOffer.applicants[0].staffId.toString()).toBe(mockHonorarioId);
       expect(mockOffer.applicants[0].status).toBe('pending');
 
-      // 1. Alerta OPS-05 en MongoDB para la campana de jefatura
       expect(Alert.create).toHaveBeenCalledWith(
         expect.objectContaining({
           ruleId: 'OPS-05',
@@ -395,7 +440,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         })
       );
 
-      // 2. Emisión Socket para campana en tiempo real con status active
       expect(socketService.emitAlertNew).toHaveBeenCalledWith(
         mockServiceId.toString(),
         expect.objectContaining({
@@ -405,7 +449,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         })
       );
 
-      // 3. Emisión Socket para actualizar contador de postulantes en vivo (de 0 a 1)
       expect(socketService.emitOfferApplied).toHaveBeenCalledWith(
         mockServiceId.toString(),
         expect.objectContaining({
@@ -415,30 +458,31 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       );
     });
 
-    it('rechaza con 400 si el funcionario no es de estamento/cargo compatible', async () => {
+    it('rechaza con 400 (AppError vía next) si el funcionario no es de estamento/cargo compatible', async () => {
       const mockOtherPositionStaff = {
         ...mockHonorarioStaff,
-        positionId: { _id: 'other_pos', name: 'Médico' },
+        positionId: { _id: '507f1f77bcf86cd799439045', name: 'Médico' },
       };
 
-      (Staff.findById as any).mockImplementation(() =>
-        createStaffQueryMock(mockOtherPositionStaff)
-      );
+      (Staff.findById as any).mockImplementation(() => chainable(mockOtherPositionStaff));
+      (Staff.findOne as any).mockImplementation(() => chainable(mockOtherPositionStaff));
 
       const mockOffer = {
         _id: mockOfferId,
-        positionId: mockPositionId, // TENS
+        positionId: mockPositionId,
+        expiresAt: new Date(Date.now() + 86400_000),
         status: 'open',
         applicants: [],
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockOffer));
 
       const response = await request(app)
         .post(`/api/replacement-offers/${mockOfferId}/apply`)
         .set('Cookie', [validPwaCookie]);
 
       expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
       expect(response.body.message).toMatch(/cargo/i);
     });
   });
@@ -449,13 +493,14 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         _id: mockOfferId,
         serviceId: mockServiceId,
         status: 'open',
-        applicants: [
-          { staffId: mockHonorarioId, status: 'pending' },
-        ],
-        save: vi.fn().mockResolvedValue(true),
+        applicants: [{ staffId: mockHonorarioId, status: 'pending' }],
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async () => {
+        mockOffer.applicants[0].status = 'cancelled_by_staff';
+        return mockOffer;
+      });
+      (Alert.findOne as any).mockResolvedValue(null);
 
       const response = await request(app)
         .post(`/api/replacement-offers/${mockOfferId}/withdraw`)
@@ -464,9 +509,7 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.status).toBe(200);
       expect(response.body.success).toBe(true);
       expect(mockOffer.applicants[0].status).toBe('cancelled_by_staff');
-      expect(mockOffer.save).toHaveBeenCalled();
 
-      // Emisión de socket con contador actualizado descontando el retiro (0)
       expect(socketService.emitOfferApplied).toHaveBeenCalledWith(
         mockServiceId.toString(),
         expect.objectContaining({
@@ -485,17 +528,11 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
           serviceId: { _id: mockServiceId, nombre: 'Urgencias' },
           positionId: { _id: mockPositionId, name: 'Tens' },
           status: 'open',
-          applicants: [
-            { staffId: mockHonorarioId, status: 'cancelled_by_staff' },
-          ],
+          applicants: [{ staffId: mockHonorarioId, status: 'cancelled_by_staff' }],
         },
       ];
 
-      (ReplacementOffer.find as any).mockReturnValue({
-        populate: vi.fn().mockReturnValue({
-          sort: vi.fn().mockResolvedValue(mockOffers),
-        }),
-      });
+      (ReplacementOffer.find as any).mockReturnValue(chainable(mockOffers));
 
       const response = await request(app).get('/api/replacement-offers');
 
@@ -513,10 +550,12 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         fecha_inicio: new Date('2026-10-05T08:00:00.000Z'),
         status: 'open',
         applicants: [],
-        save: vi.fn().mockResolvedValue(true),
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async () => {
+        mockOffer.status = 'finalized';
+        return mockOffer;
+      });
       (Alert.create as any).mockResolvedValue({
         _id: '507f1f77bcf86cd799439099',
         ruleId: 'OPS-04',
@@ -527,7 +566,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       await ReplacementOfferService.processOfferExpiration(mockOfferId);
 
       expect(mockOffer.status).toBe('finalized');
-      expect(mockOffer.save).toHaveBeenCalled();
       expect(Alert.create).toHaveBeenCalledWith(
         expect.objectContaining({
           ruleId: 'OPS-04',
@@ -546,15 +584,16 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         fecha_inicio: new Date('2026-10-05T08:00:00.000Z'),
         status: 'open',
         applicants: [{ staffId: mockHonorarioId, status: 'pending' }],
-        save: vi.fn().mockResolvedValue(true),
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async () => {
+        mockOffer.status = 'finalized';
+        return mockOffer;
+      });
 
       await ReplacementOfferService.processOfferExpiration(mockOfferId);
 
       expect(mockOffer.status).toBe('finalized');
-      expect(mockOffer.save).toHaveBeenCalled();
       expect(Alert.create).not.toHaveBeenCalled();
     });
   });
@@ -566,7 +605,7 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         applicants: [{ staffId: mockHonorarioId, status: 'pending' }],
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockOffer));
 
       const mockScoredList = [
         {
@@ -577,13 +616,9 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
           positionName: 'Técnico en Enfermería',
           score: 85,
           breakdown: {
-            previousReplacements: 3,
-            accumulatedHoursMonthly: 40,
-            hoursSinceLastShift: 36,
             matchesPosition: true,
-            cleanRecord: true,
-            nearWeeklyCapPenalty: false,
-            nightShiftAdjacencyPenalty: false,
+            hoursSinceLastShift: 36,
+            historicalHoursInService: 40,
           },
         },
       ];
@@ -597,7 +632,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.body.data.isCallList).toBe(false);
       expect(response.body.data.candidates).toHaveLength(1);
       expect(response.body.data.candidates[0].score).toBe(85);
-      expect(response.body.data.candidates[0].breakdown.previousReplacements).toBe(3);
     });
 
     it('retorna Top 10 candidatos con teléfonos directos e isCallList: true si no hay postulantes', async () => {
@@ -611,7 +645,7 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         applicants: [],
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockOffer));
 
       const mockTopList = [
         {
@@ -622,13 +656,9 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
           positionName: 'Técnico en Enfermería',
           score: 70,
           breakdown: {
-            previousReplacements: 1,
-            accumulatedHoursMonthly: 20,
-            hoursSinceLastShift: 48,
             matchesPosition: true,
-            cleanRecord: true,
-            nearWeeklyCapPenalty: false,
-            nightShiftAdjacencyPenalty: false,
+            hoursSinceLastShift: 48,
+            historicalHoursInService: 20,
           },
         },
       ];
@@ -643,6 +673,16 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.body.data.candidates).toHaveLength(1);
       expect(response.body.data.candidates[0].phone).toBe('+56999887766');
     });
+
+    it('propaga AppError 404 vía next(error) cuando la convocatoria no existe', async () => {
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(null));
+
+      const response = await request(app).get(`/api/replacement-offers/${mockOfferId}/scoring`);
+
+      expect(response.status).toBe(404);
+      expect(response.body.success).toBe(false);
+      expect(response.body.message).toMatch(/no encontrada/i);
+    });
   });
 
   describe('PATCH /api/replacement-offers/:id/cancel (Anulación de Convocatoria)', () => {
@@ -652,10 +692,16 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
         serviceId: mockServiceId,
         status: 'open',
         observaciones: 'Original',
-        save: vi.fn().mockResolvedValue(true),
       };
 
-      (ReplacementOffer.findById as any).mockResolvedValue(mockOffer);
+      (ReplacementOffer.findById as any).mockReturnValue(chainable(mockOffer));
+      (ReplacementOffer.findOneAndUpdate as any).mockImplementation(async (_filter: any, update: any) => {
+        mockOffer.status = update.$set.status;
+        if (update.$set.observaciones) {
+          mockOffer.observaciones = update.$set.observaciones;
+        }
+        return mockOffer;
+      });
 
       const response = await request(app)
         .patch(`/api/replacement-offers/${mockOfferId}/cancel`)
@@ -665,7 +711,6 @@ describe('Replacement Offer Controller - Integration & Cascade Flow (TDD RED)', 
       expect(response.body.success).toBe(true);
       expect(mockOffer.status).toBe('cancelled');
       expect(mockOffer.observaciones).toContain('Reorganización de personal');
-      expect(mockOffer.save).toHaveBeenCalled();
       expect(socketService.emitOfferCancelled).toHaveBeenCalledWith(
         mockServiceId.toString(),
         expect.objectContaining({

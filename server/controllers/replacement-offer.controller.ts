@@ -1,7 +1,48 @@
 import { Request, Response, NextFunction } from 'express';
 import ReplacementOfferService from '../services/replacement-offer.service';
-import AvailabilityService from '../services/availability.service';
-import ReplacementOffer from '../models/replacement-offer.model';
+import { AuthRequest } from '../middleware/authentication.middleware';
+import { checkPeriodLock } from '../middleware/period-lock.middleware';
+import { getChileMonthYear } from '../utils/date.util';
+import { AppError } from '../errors/app-error';
+
+function extractStaffId(req: Request): string {
+  const staff = (req as AuthRequest).staff as
+    | { _id?: { toString(): string }; id?: string }
+    | undefined;
+  return staff?._id?.toString() || staff?.id || '';
+}
+
+async function checkOfferDatesPeriodLock(
+  req: AuthRequest,
+  res: Response,
+  fechaInicio: Date | string,
+  fechaTermino: Date | string,
+  staffId: string
+): Promise<boolean> {
+  const startMY = getChileMonthYear(fechaInicio);
+  const startAllowed = await checkPeriodLock(
+    req,
+    res,
+    startMY.month,
+    startMY.year,
+    staffId
+  );
+  if (!startAllowed) return false;
+
+  const endMY = getChileMonthYear(fechaTermino);
+  if (endMY.month !== startMY.month || endMY.year !== startMY.year) {
+    const endAllowed = await checkPeriodLock(
+      req,
+      res,
+      endMY.month,
+      endMY.year,
+      staffId
+    );
+    if (!endAllowed) return false;
+  }
+
+  return true;
+}
 
 export const createOfferHandler = async (
   req: Request,
@@ -9,18 +50,24 @@ export const createOfferHandler = async (
   next: NextFunction
 ) => {
   try {
-    const creatorStaffId = (req as any).staff?._id?.toString() || (req as any).staff?.id;
+    const creatorStaffId = extractStaffId(req);
+    const allowed = await checkOfferDatesPeriodLock(
+      req as AuthRequest,
+      res,
+      req.body.fecha_inicio,
+      req.body.fecha_termino,
+      String(req.body.id_saliente || creatorStaffId)
+    );
+    if (!allowed) return;
+
     const result = await ReplacementOfferService.createOffer(req.body, creatorStaffId);
     return res.status(201).json({
       success: true,
       message: 'Convocatoria de reemplazo creada exitosamente',
       data: result,
     });
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -36,8 +83,8 @@ export const getOffersHandler = async (
       status: status ? String(status) : undefined,
     });
     return res.status(200).json({ success: true, data });
-  } catch (error: any) {
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -47,18 +94,15 @@ export const cancelOfferHandler = async (
   next: NextFunction
 ) => {
   try {
-    const staffId = (req as any).staff?._id?.toString();
+    const staffId = extractStaffId(req);
     const result = await ReplacementOfferService.cancelOffer(
       req.params.id,
       staffId,
       req.body?.reason
     );
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -68,19 +112,31 @@ export const awardOfferHandler = async (
   next: NextFunction
 ) => {
   try {
-    const awardedBy = (req as any).staff?._id?.toString();
+    const awardedBy = extractStaffId(req);
     const { targetStaffId } = req.body;
+
+    const offerRange = await ReplacementOfferService.getOfferPeriodRange(req.params.id);
+    if (!offerRange) {
+      throw new AppError(404, 'Convocatoria no encontrada');
+    }
+
+    const allowed = await checkOfferDatesPeriodLock(
+      req as AuthRequest,
+      res,
+      offerRange.fecha_inicio,
+      offerRange.fecha_termino,
+      String(targetStaffId)
+    );
+    if (!allowed) return;
+
     const result = await ReplacementOfferService.awardOffer(
       req.params.id,
       targetStaffId,
       awardedBy
     );
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -90,14 +146,11 @@ export const getOpenOffersHandler = async (
   next: NextFunction
 ) => {
   try {
-    const staffId = (req as any).staff?._id?.toString();
+    const staffId = extractStaffId(req);
     const data = await ReplacementOfferService.getOpenOffersForHonorario(staffId);
     return res.status(200).json({ success: true, data });
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -107,11 +160,11 @@ export const getMyApplicationsHandler = async (
   next: NextFunction
 ) => {
   try {
-    const staffId = (req as any).staff?._id?.toString();
+    const staffId = extractStaffId(req);
     const data = await ReplacementOfferService.getMyApplications(staffId);
     return res.status(200).json({ success: true, data });
-  } catch (error: any) {
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -121,14 +174,11 @@ export const applyOfferHandler = async (
   next: NextFunction
 ) => {
   try {
-    const staffId = (req as any).staff?._id?.toString();
+    const staffId = extractStaffId(req);
     const result = await ReplacementOfferService.applyToOffer(req.params.id, staffId);
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -138,17 +188,14 @@ export const withdrawOfferHandler = async (
   next: NextFunction
 ) => {
   try {
-    const staffId = (req as any).staff?._id?.toString();
+    const staffId = extractStaffId(req);
     const result = await ReplacementOfferService.withdrawApplication(
       req.params.id,
       staffId
     );
     return res.status(200).json(result);
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };
 
@@ -158,54 +205,12 @@ export const getOfferScoringHandler = async (
   next: NextFunction
 ) => {
   try {
-    const offerId = req.params.id;
-    const offer = await ReplacementOffer.findById(offerId);
-    if (!offer) {
-      return res.status(404).json({ success: false, message: 'Convocatoria no encontrada' });
-    }
-
-    const hasApplicants =
-      offer.applicants &&
-      offer.applicants.some(
-        (a: any) => a.status === 'pending' || a.status === 'selected'
-      );
-
-    let candidates: any[] = [];
-    let isCallList = false;
-
-    if (hasApplicants) {
-      candidates = await AvailabilityService.scoreOfferApplicants(offerId);
-    } else {
-      if (offer.status === 'open' || offer.status === 'finalized') {
-        isCallList = true;
-        const srvId =
-          (offer.serviceId as any)?._id?.toString() || offer.serviceId?.toString();
-        const posId =
-          (offer.positionId as any)?._id?.toString() || offer.positionId?.toString();
-        candidates = await AvailabilityService.getTopEligibleCandidates(
-          srvId,
-          posId,
-          offer.fecha_inicio,
-          offer.fecha_termino
-        );
-      } else {
-        isCallList = false;
-        candidates = [];
-      }
-    }
-
+    const data = await ReplacementOfferService.getOfferScoring(req.params.id);
     return res.status(200).json({
       success: true,
-      data: {
-        offerId,
-        isCallList,
-        candidates,
-      },
+      data,
     });
-  } catch (error: any) {
-    if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
-    }
-    next(error);
+  } catch (error) {
+    return next(error);
   }
 };

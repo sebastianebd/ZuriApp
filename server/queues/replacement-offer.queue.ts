@@ -1,4 +1,6 @@
 import { Queue, Worker, Job } from "bullmq";
+import * as Sentry from "@sentry/node";
+import env from "../config/env.config";
 import logger from "../config/logger.config";
 import bullmqConnection from "../config/bullmq-connection";
 import ReplacementOfferService from "../services/replacement-offer.service";
@@ -18,7 +20,11 @@ export const replacementOfferQueue = new Queue(REPLACEMENT_OFFER_QUEUE, {
   },
 });
 
-export const setupReplacementOfferWorker = () => {
+export const setupReplacementOfferWorker = (): Worker | null => {
+  if (env.isTest) {
+    return null;
+  }
+
   const worker = new Worker(
     REPLACEMENT_OFFER_QUEUE,
     async (job: Job) => {
@@ -36,7 +42,10 @@ export const setupReplacementOfferWorker = () => {
   });
 
   worker.on("failed", (job: Job | undefined, err: Error) => {
-    logger.error(`[ReplacementOfferWorker] Job ${job?.id} falló: ${err.message}`, { stack: err.stack });
+    logger.error(`[ReplacementOfferWorker] Job ${job?.id} falló: ${err.message}`, {
+      stack: err.stack,
+    });
+    Sentry.captureException(err);
   });
 
   return worker;

@@ -12,8 +12,11 @@ import {
 } from '../../controllers/replacement-offer.controller';
 import authMiddleware, { requirePermission } from '../../middleware/authentication.middleware';
 import portalAuthMiddleware from '../../middleware/portal-auth.middleware';
+import { verifyCsrfOrigin } from '../../middleware/csrf-origin.middleware';
+import { validateObjectId } from '../../middleware/validate-object-id.middleware';
 import { validateSchema } from '../../middleware/validate.middleware';
 import {
+  getOffersQuerySchema,
   createReplacementOfferSchema,
   awardOfferSchema,
   applyOfferSchema,
@@ -29,19 +32,29 @@ router.get('/open', portalAuthMiddleware, getOpenOffersHandler);
 router.get('/my-applications', portalAuthMiddleware, getMyApplicationsHandler);
 router.post(
   '/:id/apply',
+  verifyCsrfOrigin,
   portalAuthMiddleware,
+  validateObjectId(),
   validateSchema(applyOfferSchema),
   applyOfferHandler
 );
 router.post(
   '/:id/withdraw',
+  verifyCsrfOrigin,
   portalAuthMiddleware,
+  validateObjectId(),
   validateSchema(withdrawOfferSchema),
   withdrawOfferHandler
 );
 
 // ==================== RUTAS JEFATURA / DESKTOP ====================
-router.get('/', authMiddleware, requirePermission('shifts.view'), getOffersHandler);
+router.get(
+  '/',
+  authMiddleware,
+  requirePermission('shifts.view'),
+  validateSchema(getOffersQuerySchema),
+  getOffersHandler
+);
 router.post(
   '/',
   authMiddleware,
@@ -53,6 +66,7 @@ router.patch(
   '/:id/cancel',
   authMiddleware,
   requirePermission('shifts.update'),
+  validateObjectId(),
   validateSchema(cancelOfferSchema),
   cancelOfferHandler
 );
@@ -60,6 +74,7 @@ router.post(
   '/:id/award',
   authMiddleware,
   requirePermission('shifts.create'),
+  validateObjectId(),
   validateSchema(awardOfferSchema),
   awardOfferHandler
 );
@@ -67,6 +82,7 @@ router.get(
   '/:id/scoring',
   authMiddleware,
   requirePermission('shifts.view'),
+  validateObjectId(),
   getOfferScoringHandler
 );
 

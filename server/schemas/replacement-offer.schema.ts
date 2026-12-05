@@ -1,10 +1,21 @@
 import { z } from 'zod';
 
+const objectIdSchema = z
+  .string()
+  .regex(/^[0-9a-fA-F]{24}$/, 'ID inválido');
+
+export const getOffersQuerySchema = z.object({
+  query: z.object({
+    serviceId: objectIdSchema.optional(),
+    status: z.enum(['open', 'finalized', 'filled', 'cancelled']).optional(),
+  }),
+});
+
 export const createReplacementOfferSchema = z.object({
   body: z.object({
-    serviceId: z.string().min(1, 'El ID de servicio es requerido'),
-    positionId: z.string().min(1, 'El ID de cargo es requerido'),
-    id_saliente: z.string().min(1, 'El ID del funcionario saliente es requerido'),
+    serviceId: objectIdSchema,
+    positionId: objectIdSchema,
+    id_saliente: objectIdSchema,
     motivo: z.enum([
       'LICENCIA_MEDICA',
       'PRE_POST_NATAL',
@@ -17,7 +28,7 @@ export const createReplacementOfferSchema = z.object({
     ]),
     observaciones: z.string().optional(),
     tipo_turno: z.string().min(1, 'El tipo de turno es requerido'),
-    turn_type_id: z.string().optional(),
+    turn_type_id: objectIdSchema.optional(),
     fecha_inicio: z.string().min(1, 'La fecha de inicio es requerida'),
     fecha_termino: z.string().min(1, 'La fecha de término es requerida'),
     expiresAt: z.string().min(1, 'La fecha de expiración es requerida'),
@@ -26,33 +37,39 @@ export const createReplacementOfferSchema = z.object({
 
 export const awardOfferSchema = z.object({
   params: z.object({
-    id: z.string().min(1, 'El ID de la oferta es requerido'),
+    id: objectIdSchema,
   }),
   body: z.object({
-    targetStaffId: z.string().min(1, 'El ID del funcionario a adjudicar es requerido'),
+    targetStaffId: objectIdSchema,
   }),
 });
 
 export const applyOfferSchema = z.object({
   params: z.object({
-    id: z.string().min(1, 'El ID de la oferta es requerido'),
+    id: objectIdSchema,
   }),
-  body: z.object({
-    notes: z.string().optional(),
-  }).optional().default({}),
+  body: z
+    .object({
+      notes: z.string().optional(),
+    })
+    .optional()
+    .default({}),
 });
 
 export const withdrawOfferSchema = z.object({
   params: z.object({
-    id: z.string().min(1, 'El ID de la oferta es requerido'),
+    id: objectIdSchema,
   }),
 });
 
 export const cancelOfferSchema = z.object({
   params: z.object({
-    id: z.string().min(1, 'El ID de la oferta es requerido'),
+    id: objectIdSchema,
   }),
-  body: z.object({
-    reason: z.string().optional(),
-  }).optional().default({}),
+  body: z
+    .object({
+      reason: z.string().optional(),
+    })
+    .optional()
+    .default({}),
 });

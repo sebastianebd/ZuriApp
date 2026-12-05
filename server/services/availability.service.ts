@@ -1,75 +1,171 @@
 import mongoose from 'mongoose';
-import dayjs from 'dayjs';
-import isoWeek from 'dayjs/plugin/isoWeek';
 import ReplacementOffer from '../models/replacement-offer.model';
 import Replacement from '../models/replacement.model';
 import Staff from '../models/staff.model';
-import ShiftConfirmation from '../models/shift-confirmation.model';
 import TurnAssignment from '../models/turn-assignment.model';
+import { AppError } from '../errors/app-error';
+import { CHILE_TIMEZONE, dayjs } from '../utils/date.util';
 import {
   CandidateScoreBreakdown,
   ScoredCandidateDTO,
 } from '../types/replacement-offer.types';
 
-dayjs.extend(isoWeek);
+export const EXCLUDED_REPLACEMENT_STATUSES = [
+  'ANULADO',
+  'CANCELADO',
+  'RECHAZADO',
+] as const;
 
 interface ShiftWindow {
   start: Date;
   end: Date;
-  isNight?: boolean;
-  hours?: number;
+}
+
+interface SequenceDayRecord {
+  dia: number;
+  turno_entrada?: string | null;
+  turno_salida?: string | null;
+  es_libre: boolean;
+  sigla: string;
+}
+
+interface ReplacementRecord {
+  id_entrante?: mongoose.Types.ObjectId | string;
+  servicio?: mongoose.Types.ObjectId | string;
+  fecha_inicio: Date | string;
+  fecha_termino: Date | string;
+  status?: string;
+}
+
+interface TurnAssignmentRecord {
+  staffId?: mongoose.Types.ObjectId | string;
+  start_date: Date | string;
+  end_date: Date | string;
+  snapshot_secuencia?: SequenceDayRecord[];
+}
+
+interface PopulatedPositionRef {
+  _id?: mongoose.Types.ObjectId | string;
+  name?: string;
+}
+
+interface StaffCandidateRecord {
+  _id?: mongoose.Types.ObjectId | string;
+  id?: string;
+  rut: string;
+  firstName: string;
+  lastName: string;
+  phone?: string;
+  isActive: boolean;
+  isDeleted?: boolean;
+  positionId?: PopulatedPositionRef | mongoose.Types.ObjectId | string;
+  positionName?: string;
+}
+
+function toIdString(
+  ref: { _id?: mongoose.Types.ObjectId | string } | mongoose.Types.ObjectId | string | undefined
+): string {
+  if (!ref) return '';
+  if (typeof ref === 'string') return ref;
+  if (typeof ref === 'object' && '_id' in ref && ref._id) {
+    return ref._id.toString();
+  }
+  return ref.toString();
+}
+
+function isActiveReplacementStatus(status?: string): boolean {
+  if (!status) return true;
+  const upper = status.toUpperCase();
+  return !(EXCLUDED_REPLACEMENT_STATUSES as readonly string[]).includes(upper);
+}
+
+function expandAssignmentToWindows(
+  assignment: TurnAssignmentRecord,
+  windowStart: Date,
+  windowEnd: Date
+): ShiftWindow[] {
+  if (!assignment.start_date || !assignment.end_date) {
+    return [];
+  }
+
+  const assignStartUtc = dayjs.utc(assignment.start_date).startOf('day');
+  const assignEndUtc = dayjs.utc(assignment.end_date).startOf('day');
+  const winStartUtc = dayjs.utc(windowStart).startOf('day');
+  const winEndUtc = dayjs.utc(windowEnd).startOf('day');
+
+  const iterStart = assignStartUtc.isAfter(winStartUtc) ? assignStartUtc : winStartUtc;
+  const iterEnd = assignEndUtc.isBefore(winEndUtc) ? assignEndUtc : winEndUtc;
+
+  if (iterStart.isAfter(iterEnd)) {
+    return [];
+  }
+
+  const windows: ShiftWindow[] = [];
+  const totalDays = iterEnd.diff(iterStart, 'day') + 1;
+  const seq = assignment.snapshot_secuencia;
+
+  for (let i = 0; i < totalDays; i++) {
+    const currentUtc = iterStart.add(i, 'day');
+    const dateStr = currentUtc.format('YYYY-MM-DD');
+
+    if (Array.isArray(seq) && seq.length > 0) {
+      const diffDays = currentUtc.diff(assignStartUtc, 'day');
+      if (diffDays < 0) continue;
+      const seqDay = seq[diffDays % seq.length];
+      if (!seqDay || seqDay.es_libre || seqDay.sigla === 'X' || seqDay.sigla === '-') {
+        continue;
+      }
+
+      const entryTime = seqDay.turno_entrada || '08:00';
+      const exitTime = seqDay.turno_salida || '20:00';
+      const startM = dayjs.tz(`${dateStr} ${entryTime}`, 'YYYY-MM-DD HH:mm', CHILE_TIMEZONE);
+      let endM = dayjs.tz(`${dateStr} ${exitTime}`, 'YYYY-MM-DD HH:mm', CHILE_TIMEZONE);
+      if (!endM.isAfter(startM)) {
+        endM = endM.add(1, 'day');
+      }
+      windows.push({ start: startM.toDate(), end: endM.toDate() });
+    } else {
+      const startM = dayjs.tz(`${dateStr} 08:00`, 'YYYY-MM-DD HH:mm', CHILE_TIMEZONE);
+      const endM = dayjs.tz(`${dateStr} 20:00`, 'YYYY-MM-DD HH:mm', CHILE_TIMEZONE);
+      windows.push({ start: startM.toDate(), end: endM.toDate() });
+    }
+  }
+
+  return windows;
 }
 
 export class AvailabilityService {
   /**
-   * Pre-valida en memoria si un candidato cumple todas las restricciones normativas
-   * (colisión de horarios, descanso insuficiente < 12h NORM-01, doble turno continuo NORM-02).
+   * Evalúa cumplimiento normativo 100% en memoria sobre reemplazos y asignaciones precargadas.
    */
-  static async validateCompliance(
-    staffId: string,
+  private static evaluateComplianceInMemory(
     dateStart: Date,
     dateEnd: Date,
-    _shiftType: string
-  ): Promise<{ valid: boolean; violations: string[] }> {
+    replacements: ReplacementRecord[],
+    assignments: TurnAssignmentRecord[]
+  ): { valid: boolean; violations: string[] } {
     const violations: string[] = [];
 
     const offerStart = dayjs(dateStart);
     const offerEnd = dayjs(dateEnd);
-
-    // Buscar turnos de reemplazo activos del funcionario en una ventana de +/- 48h
     const windowStart = offerStart.subtract(2, 'day').toDate();
     const windowEnd = offerEnd.add(2, 'day').toDate();
 
-    const [replacements, assignments] = await Promise.all([
-      Replacement.find({
-        id_entrante: staffId,
-        status: { $ne: 'anulado' },
-        fecha_inicio: { $lte: windowEnd },
-        fecha_termino: { $gte: windowStart },
-      }),
-      TurnAssignment.find({
-        staffId,
-        date: { $gte: windowStart, $lte: windowEnd },
-      }),
-    ]);
-
     const existingWindows: ShiftWindow[] = [];
 
-    replacements.forEach((r: any) => {
-      existingWindows.push({
-        start: new Date(r.fecha_inicio),
-        end: new Date(r.fecha_termino),
-      });
-    });
-
-    assignments.forEach((a: any) => {
-      if (a.date) {
-        // Turno por defecto de 12 horas si no hay detalles de horario
-        const st = dayjs(a.date).hour(8).minute(0).toDate();
-        const et = dayjs(a.date).hour(20).minute(0).toDate();
-        existingWindows.push({ start: st, end: et });
+    for (const r of replacements) {
+      if (!isActiveReplacementStatus(r.status)) continue;
+      const rStart = new Date(r.fecha_inicio);
+      const rEnd = new Date(r.fecha_termino);
+      if (rStart <= windowEnd && rEnd >= windowStart) {
+        existingWindows.push({ start: rStart, end: rEnd });
       }
-    });
+    }
+
+    for (const a of assignments) {
+      const windows = expandAssignmentToWindows(a, windowStart, windowEnd);
+      existingWindows.push(...windows);
+    }
 
     for (const ex of existingWindows) {
       const exStart = dayjs(ex.start);
@@ -77,46 +173,34 @@ export class AvailabilityService {
 
       // 1. Colisión exacta o superposición: exStart < offerEnd && exEnd > offerStart
       const isOverlap = exStart.isBefore(offerEnd) && exEnd.isAfter(offerStart);
-      if (isOverlap) {
-        if (!violations.includes('COLLISION')) {
-          violations.push('COLLISION');
-        }
+      if (isOverlap && !violations.includes('COLLISION')) {
+        violations.push('COLLISION');
       }
 
       // 2. Doble turno continuo (NORM-02): gap <= 30 min y jornada continua >= 20 horas
-      // Caso A: ex termina y oferta empieza
       const gapBeforeMin = Math.abs(offerStart.diff(exEnd, 'minute'));
       const durationA = offerEnd.diff(exStart, 'minute');
-      if (gapBeforeMin <= 30 && durationA >= 20 * 60) {
-        if (!violations.includes('NORM-02')) {
-          violations.push('NORM-02');
-        }
+      if (gapBeforeMin <= 30 && durationA >= 20 * 60 && !violations.includes('NORM-02')) {
+        violations.push('NORM-02');
       }
 
-      // Caso B: oferta termina y ex empieza
       const gapAfterMin = Math.abs(exStart.diff(offerEnd, 'minute'));
       const durationB = exEnd.diff(offerStart, 'minute');
-      if (gapAfterMin <= 30 && durationB >= 20 * 60) {
-        if (!violations.includes('NORM-02')) {
-          violations.push('NORM-02');
-        }
+      if (gapAfterMin <= 30 && durationB >= 20 * 60 && !violations.includes('NORM-02')) {
+        violations.push('NORM-02');
       }
 
       // 3. Descanso insuficiente de 12h (NORM-01): gap positivo pero < 720 min
       if (!isOverlap) {
         if (offerStart.isAfter(exEnd) || offerStart.isSame(exEnd)) {
           const restMin = offerStart.diff(exEnd, 'minute');
-          if (restMin < 12 * 60) {
-            if (!violations.includes('NORM-01')) {
-              violations.push('NORM-01');
-            }
+          if (restMin < 12 * 60 && !violations.includes('NORM-01')) {
+            violations.push('NORM-01');
           }
         } else if (exStart.isAfter(offerEnd) || exStart.isSame(offerEnd)) {
           const restMin = exStart.diff(offerEnd, 'minute');
-          if (restMin < 12 * 60) {
-            if (!violations.includes('NORM-01')) {
-              violations.push('NORM-01');
-            }
+          if (restMin < 12 * 60 && !violations.includes('NORM-01')) {
+            violations.push('NORM-01');
           }
         }
       }
@@ -129,76 +213,71 @@ export class AvailabilityService {
   }
 
   /**
-   * Calcula el puntaje en memoria y su desglose detallado para un funcionario específico.
+   * Calcula el puntaje y desglose 100% en memoria para un candidato a partir de sus reemplazos precargados.
    */
-  private static async calculateScoreForStaff(
-    staff: any,
+  private static calculateScoreInMemory(
+    staff: StaffCandidateRecord,
     targetServiceId: string,
     targetPositionId: string,
     offerStart: Date,
-    offerEnd: Date
-  ): Promise<ScoredCandidateDTO> {
-    const staffId = staff._id?.toString() || staff.id;
+    staffReplacements: ReplacementRecord[]
+  ): ScoredCandidateDTO {
+    const staffId = toIdString(staff._id) || staff.id || '';
     const startM = dayjs(offerStart);
-    const endM = dayjs(offerEnd);
+    const activeReplacements = staffReplacements.filter((r) =>
+      isActiveReplacementStatus(r.status)
+    );
 
-    // 1. Reemplazos previos históricos en el servicio solicitante
-    // Buscamos todos los turnos que no estén anulados para este funcionario
-    const allReplacements = await Replacement.find({
-      id_entrante: staffId,
-      status: { $ne: 'anulado' },
-    });
-
+    // 1. Horas históricas en el servicio solicitante
     let historicalHoursInService = 0;
-    allReplacements.forEach((r: any) => {
-      const srvId = r.servicio?.toString() || r.servicio;
+    for (const r of activeReplacements) {
+      const srvId = toIdString(r.servicio);
       if (srvId === targetServiceId.toString()) {
         const rStart = dayjs(r.fecha_inicio);
         const rEnd = dayjs(r.fecha_termino);
         const h = rEnd.diff(rStart, 'hour', true);
         historicalHoursInService += Math.max(0, h);
       }
-    });
+    }
 
     // 2. Horas de descanso desde el último turno (de todos los servicios)
     let hoursSinceLastShift = 999;
     let lastShiftEnd: dayjs.Dayjs | null = null;
 
-    allReplacements.forEach((r: any) => {
+    for (const r of activeReplacements) {
       const rEnd = dayjs(r.fecha_termino);
       if (rEnd.isBefore(startM)) {
         if (!lastShiftEnd || rEnd.isAfter(lastShiftEnd)) {
           lastShiftEnd = rEnd;
         }
       }
-    });
+    }
 
     if (lastShiftEnd) {
       hoursSinceLastShift = Number(startM.diff(lastShiftEnd, 'hour', true).toFixed(1));
     }
 
     // 3. Concordancia exacta de cargo
-    const staffPosId = staff.positionId?._id?.toString() || staff.positionId?.toString();
+    const staffPosId = toIdString(staff.positionId);
     const matchesPosition = staffPosId === targetPositionId.toString();
 
-    // === NUEVO MOTOR DE PUNTUACIÓN SIMPLIFICADO ===
     const pointsPosition = matchesPosition ? 30 : 0;
     const pointsRest = hoursSinceLastShift >= 24 ? 20 : 0;
-    // 1 punto por cada 12 horas trabajadas históricamente en el servicio
     const pointsExperience = Math.floor(historicalHoursInService / 12);
 
     const score = Math.max(0, pointsPosition + pointsRest + pointsExperience);
 
-    const breakdown: any = {
+    const breakdown: CandidateScoreBreakdown = {
       matchesPosition,
       hoursSinceLastShift,
       historicalHoursInService: Math.round(historicalHoursInService),
     };
 
-    const positionName =
-      (staff.positionId as any)?.name ||
-      staff.positionName ||
-      'Funcionario/a';
+    const positionObj =
+      typeof staff.positionId === 'object' && staff.positionId !== null
+        ? (staff.positionId as PopulatedPositionRef)
+        : undefined;
+    const positionName = positionObj?.name || staff.positionName || 'Funcionario/a';
 
     return {
       staffId,
@@ -212,18 +291,111 @@ export class AvailabilityService {
   }
 
   /**
-   * Evalúa y rankea a los postulantes registrados de una convocatoria específica.
+   * Precarga en lote (2 queries con $in + .lean() + proyección mínima) los reemplazos y
+   * asignaciones de turno de un conjunto de funcionarios para eliminar el patrón N+1.
    */
-  static async scoreOfferApplicants(offerId: string): Promise<ScoredCandidateDTO[]> {
-    const offer = await ReplacementOffer.findById(offerId).populate([
-      'serviceId',
-      'positionId',
+  private static async preloadCandidateData(
+    staffIds: string[],
+    dateStart: Date,
+    dateEnd: Date
+  ): Promise<{
+    replacementsByStaff: Map<string, ReplacementRecord[]>;
+    assignmentsByStaff: Map<string, TurnAssignmentRecord[]>;
+  }> {
+    const replacementsByStaff = new Map<string, ReplacementRecord[]>();
+    const assignmentsByStaff = new Map<string, TurnAssignmentRecord[]>();
+
+    if (staffIds.length === 0) {
+      return { replacementsByStaff, assignmentsByStaff };
+    }
+
+    const windowStart = dayjs(dateStart).subtract(2, 'day').toDate();
+    const windowEnd = dayjs(dateEnd).add(2, 'day').toDate();
+
+    const [allReplacements, allAssignments] = await Promise.all([
+      Replacement.find({
+        id_entrante: { $in: staffIds },
+        status: { $nin: [...EXCLUDED_REPLACEMENT_STATUSES] },
+      })
+        .select('id_entrante servicio fecha_inicio fecha_termino status')
+        .lean<ReplacementRecord[]>(),
+      TurnAssignment.find({
+        staffId: { $in: staffIds },
+        start_date: { $lte: windowEnd },
+        end_date: { $gte: windowStart },
+      })
+        .select('staffId start_date end_date snapshot_secuencia')
+        .lean<TurnAssignmentRecord[]>(),
     ]);
 
+    for (const r of allReplacements || []) {
+      const key = toIdString(r.id_entrante);
+      if (!key) continue;
+      const list = replacementsByStaff.get(key) || [];
+      list.push(r);
+      replacementsByStaff.set(key, list);
+    }
+
+    for (const a of allAssignments || []) {
+      const key = toIdString(a.staffId);
+      if (!key) continue;
+      const list = assignmentsByStaff.get(key) || [];
+      list.push(a);
+      assignmentsByStaff.set(key, list);
+    }
+
+    return { replacementsByStaff, assignmentsByStaff };
+  }
+
+  /**
+   * Pre-valida si un candidato cumple todas las restricciones normativas
+   * (colisión de horarios, descanso insuficiente < 12h NORM-01, doble turno continuo NORM-02).
+   */
+  static async validateCompliance(
+    staffId: string,
+    dateStart: Date,
+    dateEnd: Date,
+    _shiftType: string
+  ): Promise<{ valid: boolean; violations: string[] }> {
+    const windowStart = dayjs(dateStart).subtract(2, 'day').toDate();
+    const windowEnd = dayjs(dateEnd).add(2, 'day').toDate();
+
+    const [replacements, assignments] = await Promise.all([
+      Replacement.find({
+        id_entrante: staffId,
+        status: { $nin: [...EXCLUDED_REPLACEMENT_STATUSES] },
+        fecha_inicio: { $lte: windowEnd },
+        fecha_termino: { $gte: windowStart },
+      })
+        .select('id_entrante servicio fecha_inicio fecha_termino status')
+        .lean<ReplacementRecord[]>(),
+      TurnAssignment.find({
+        staffId,
+        start_date: { $lte: windowEnd },
+        end_date: { $gte: windowStart },
+      })
+        .select('staffId start_date end_date snapshot_secuencia')
+        .lean<TurnAssignmentRecord[]>(),
+    ]);
+
+    return this.evaluateComplianceInMemory(
+      dateStart,
+      dateEnd,
+      replacements || [],
+      assignments || []
+    );
+  }
+
+  /**
+   * Evalúa y rankea a los postulantes registrados de una convocatoria específica sin N+1.
+   */
+  static async scoreOfferApplicants(offerId: string): Promise<ScoredCandidateDTO[]> {
+    const offer = await ReplacementOffer.findById(offerId)
+      .populate(['serviceId', 'positionId'])
+      .lean();
+
     if (!offer) {
-      const err: any = new Error('Convocatoria no encontrada');
-      err.status = 404;
-      throw err;
+      throw new AppError(404, 'Convocatoria no encontrada');
     }
 
     if (!offer.applicants || offer.applicants.length === 0) {
@@ -231,8 +403,9 @@ export class AvailabilityService {
     }
 
     const activeApplicantIds = offer.applicants
-      .filter((a: any) => a.status === 'pending' || a.status === 'selected')
-      .map((a: any) => a.staffId?.toString());
+      .filter((a) => a.status === 'pending' || a.status === 'selected')
+      .map((a) => toIdString(a.staffId))
+      .filter(Boolean);
 
     if (activeApplicantIds.length === 0) {
       return [];
@@ -242,38 +415,55 @@ export class AvailabilityService {
       _id: { $in: activeApplicantIds },
       isActive: true,
       isDeleted: { $ne: true },
-    }).populate('positionId');
+    })
+      .populate('positionId')
+      .lean<StaffCandidateRecord[]>();
 
-    const serviceIdStr =
-      (offer.serviceId as any)?._id?.toString() || offer.serviceId?.toString();
-    const positionIdStr =
-      (offer.positionId as any)?._id?.toString() || offer.positionId?.toString();
+    const serviceIdStr = toIdString(offer.serviceId);
+    const positionIdStr = toIdString(offer.positionId);
+
+    const eligibleStaff = (staffMembers || []).filter((staff) => {
+      if (!staff.isActive || staff.isDeleted) {
+        return false;
+      }
+      const staffPosId = toIdString(staff.positionId);
+      return staffPosId === positionIdStr;
+    });
+
+    if (eligibleStaff.length === 0) {
+      return [];
+    }
+
+    const eligibleIds = eligibleStaff
+      .map((s) => toIdString(s._id) || s.id || '')
+      .filter(Boolean);
+
+    const { replacementsByStaff, assignmentsByStaff } = await this.preloadCandidateData(
+      eligibleIds,
+      offer.fecha_inicio,
+      offer.fecha_termino
+    );
 
     const scoredList: ScoredCandidateDTO[] = [];
 
-    for (const staff of staffMembers) {
-      if (!staff.isActive || staff.isDeleted) {
-        continue;
-      }
+    for (const staff of eligibleStaff) {
+      const staffId = toIdString(staff._id) || staff.id || '';
+      const staffReplacements = replacementsByStaff.get(staffId) || [];
+      const staffAssignments = assignmentsByStaff.get(staffId) || [];
 
-      const staffPosId = (staff.positionId as any)?._id?.toString() || staff.positionId?.toString();
-      if (staffPosId !== positionIdStr) {
-        continue;
-      }
-
-      const compliance = await this.validateCompliance(
-        staff._id.toString(),
+      const compliance = this.evaluateComplianceInMemory(
         offer.fecha_inicio,
         offer.fecha_termino,
-        offer.tipo_turno
+        staffReplacements,
+        staffAssignments
       );
 
-      const candidate = await this.calculateScoreForStaff(
+      const candidate = this.calculateScoreInMemory(
         staff,
         serviceIdStr,
         positionIdStr,
         offer.fecha_inicio,
-        offer.fecha_termino
+        staffReplacements
       );
 
       candidate.isValid = compliance.valid;
@@ -292,7 +482,7 @@ export class AvailabilityService {
 
   /**
    * Búsqueda activa: Identifica y rankea al Top 10 de candidatos elegibles de todo el hospital
-   * para un servicio, rango de fechas y cargo específico.
+   * para un servicio, rango de fechas y cargo específico, cargando datos en lote sin N+1.
    */
   static async getTopEligibleCandidates(
     serviceId: string,
@@ -305,25 +495,45 @@ export class AvailabilityService {
       contractType: 'HONORARIO',
       isActive: true,
       isDeleted: { $ne: true },
-    }).populate('positionId');
+    })
+      .populate('positionId')
+      .lean<StaffCandidateRecord[]>();
+
+    if (!eligibleStaffMembers || eligibleStaffMembers.length === 0) {
+      return [];
+    }
+
+    const staffIds = eligibleStaffMembers
+      .map((s) => toIdString(s._id) || s.id || '')
+      .filter(Boolean);
+
+    const { replacementsByStaff, assignmentsByStaff } = await this.preloadCandidateData(
+      staffIds,
+      dateStart,
+      dateEnd
+    );
 
     const scoredCandidates: ScoredCandidateDTO[] = [];
 
     for (const staff of eligibleStaffMembers) {
-      const compliance = await this.validateCompliance(
-        staff._id.toString(),
+      const staffId = toIdString(staff._id) || staff.id || '';
+      const staffReplacements = replacementsByStaff.get(staffId) || [];
+      const staffAssignments = assignmentsByStaff.get(staffId) || [];
+
+      const compliance = this.evaluateComplianceInMemory(
         dateStart,
         dateEnd,
-        'HONORARIO'
+        staffReplacements,
+        staffAssignments
       );
 
       if (compliance.valid) {
-        const candidate = await this.calculateScoreForStaff(
+        const candidate = this.calculateScoreInMemory(
           staff,
           serviceId,
           positionId,
           dateStart,
-          dateEnd
+          staffReplacements
         );
         scoredCandidates.push(candidate);
       }

@@ -5,43 +5,136 @@ import Staff from '../models/staff.model';
 import Service from '../models/service.model';
 import Alert from '../models/alert.model';
 import socketService from './socket.service';
+import AvailabilityService, {
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from './availability.service';
 import { replacementOfferQueue } from '../queues/replacement-offer.queue';
 import {
   CreateReplacementOfferDTO,
-  ReplacementOfferListItemDTO,
+  ScoredCandidateDTO,
 } from '../types/replacement-offer.types';
+import { AppError } from '../errors/app-error';
+import { escapeRegex } from '../utils/regex';
+import { getChileMonthYear, nowInChile } from '../utils/date.util';
 import logger from '../config/logger.config';
 import { delPattern } from '../config/redis.config';
 
-function escapeRegex(text: string): string {
-  return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+interface PopulatedEntityRef {
+  _id?: mongoose.Types.ObjectId | string;
+  nombre?: string;
+  name?: string;
+  firstName?: string;
+  lastName?: string;
 }
 
-export function countActiveApplicants(applicants?: any[]): number {
+interface ApplicantLike {
+  staffId?: mongoose.Types.ObjectId | string;
+  status?: string;
+  appliedAt?: Date;
+}
+
+function refToId(
+  ref: PopulatedEntityRef | mongoose.Types.ObjectId | string | undefined
+): string {
+  if (!ref) return '';
+  if (typeof ref === 'string') return ref;
+  if (typeof ref === 'object' && '_id' in ref && ref._id) {
+    return ref._id.toString();
+  }
+  return ref.toString();
+}
+
+export function countActiveApplicants(applicants?: ApplicantLike[]): number {
   if (!applicants || !Array.isArray(applicants)) return 0;
   return applicants.filter(
-    (a: any) => a.status === 'pending' || a.status === 'selected'
+    (a) => a.status === 'pending' || a.status === 'selected'
   ).length;
 }
 
 export class ReplacementOfferService {
   /**
-   * Crea una nueva convocatoria de reemplazo y programa el delayed job en BullMQ.
+   * Obtiene el rango de fechas de una convocatoria para validación de período cerrado.
+   */
+  static async getOfferPeriodRange(
+    offerId: string
+  ): Promise<{ fecha_inicio: Date; fecha_termino: Date } | null> {
+    const offer = await ReplacementOffer.findById(offerId)
+      .select('fecha_inicio fecha_termino')
+      .lean();
+    if (!offer) return null;
+    return {
+      fecha_inicio: offer.fecha_inicio,
+      fecha_termino: offer.fecha_termino,
+    };
+  }
+
+  /**
+   * Obtiene el scoring de postulantes o la lista de búsqueda activa (contingencia) de una oferta.
+   */
+  static async getOfferScoring(offerId: string): Promise<{
+    offerId: string;
+    isCallList: boolean;
+    candidates: ScoredCandidateDTO[];
+  }> {
+    const offer = await ReplacementOffer.findById(offerId).lean();
+    if (!offer) {
+      throw new AppError(404, 'Convocatoria no encontrada');
+    }
+
+    const hasApplicants =
+      Array.isArray(offer.applicants) &&
+      offer.applicants.some(
+        (a) => a.status === 'pending' || a.status === 'selected'
+      );
+
+    let candidates: ScoredCandidateDTO[] = [];
+    let isCallList = false;
+
+    if (hasApplicants) {
+      candidates = await AvailabilityService.scoreOfferApplicants(offerId);
+    } else if (offer.status === 'open' || offer.status === 'finalized') {
+      isCallList = true;
+      const srvId = refToId(offer.serviceId);
+      const posId = refToId(offer.positionId);
+      candidates = await AvailabilityService.getTopEligibleCandidates(
+        srvId,
+        posId,
+        offer.fecha_inicio,
+        offer.fecha_termino
+      );
+    }
+
+    return {
+      offerId,
+      isCallList,
+      candidates,
+    };
+  }
+
+  /**
+   * Crea una nueva convocatoria de reemplazo y programa el delayed job idempotente en BullMQ.
    */
   static async createOffer(
     data: CreateReplacementOfferDTO,
     creatorStaffId: string
   ) {
-    const saliente = await Staff.findById(data.id_saliente);
+    const saliente = await Staff.findOne({
+      _id: data.id_saliente,
+      isDeleted: false,
+    }).lean();
     if (!saliente) {
-      const err: any = new Error('Funcionario saliente no encontrado');
-      err.status = 404;
-      throw err;
+      throw new AppError(404, 'Funcionario saliente no encontrado');
     }
 
     // Resolver Tipo de Turno si viene especificado
-    let resolvedTurnTypeId: any = undefined;
-    let resolvedSnapshotSecuencia: any = [];
+    let resolvedTurnTypeId: mongoose.Types.ObjectId | undefined = undefined;
+    let resolvedSnapshotSecuencia: Array<{
+      dia: number;
+      turno_entrada?: string;
+      turno_salida?: string;
+      es_libre: boolean;
+      sigla: string;
+    }> = [];
 
     if (data.tipo_turno) {
       const { default: TurnTypeModel } = await import('../models/turn-type.model');
@@ -52,8 +145,20 @@ export class ReplacementOfferService {
         deleted_at: null,
       });
       if (turnTypeDoc) {
-        resolvedTurnTypeId = turnTypeDoc._id;
-        resolvedSnapshotSecuencia = turnTypeDoc.toObject().secuencia?.map(({ color, ...rest }: any) => rest) || [];
+        resolvedTurnTypeId = turnTypeDoc._id as mongoose.Types.ObjectId;
+        const turnTypeObj = turnTypeDoc.toObject();
+        resolvedSnapshotSecuencia =
+          turnTypeObj.secuencia?.map((item: {
+            dia: number;
+            turno_entrada?: string;
+            turno_salida?: string;
+            es_libre: boolean;
+            sigla: string;
+            color?: string;
+          }) => {
+            const { color: _color, ...rest } = item;
+            return rest;
+          }) || [];
       }
     }
 
@@ -69,23 +174,25 @@ export class ReplacementOfferService {
       applicants: [],
     });
 
+    const offerIdStr = offer._id.toString();
     const delayMs = Math.max(0, new Date(data.expiresAt).getTime() - Date.now());
     await replacementOfferQueue.add(
       'expireOffer',
-      { offerId: offer._id.toString() },
-      { delay: delayMs }
+      { offerId: offerIdStr },
+      { delay: delayMs, jobId: `expire-offer-${offerIdStr}` }
     );
 
     socketService.emitOfferCreated(offer.serviceId.toString(), {
-      offerId: offer._id.toString(),
+      offerId: offerIdStr,
       positionId: offer.positionId.toString(),
       tipo_turno: offer.tipo_turno,
       expiresAt: offer.expiresAt,
     });
 
+    const plainOffer = typeof offer.toObject === 'function' ? offer.toObject() : offer;
     return {
-      id: offer._id.toString(),
-      ...offer.toObject ? offer.toObject() : offer,
+      id: offerIdStr,
+      ...plainOffer,
     };
   }
 
@@ -93,82 +200,118 @@ export class ReplacementOfferService {
    * Obtiene convocatorias de servicio para la jefatura de escritorio con filtros.
    */
   static async getOffers(filters: { serviceId?: string; status?: string }) {
-    const query: any = {};
+    const query: Record<string, string> = {};
     if (filters.serviceId) query.serviceId = filters.serviceId;
     if (filters.status) query.status = filters.status;
 
     const offers = await ReplacementOffer.find(query)
       .populate(['serviceId', 'positionId', 'id_saliente', 'creado_por'])
-      .sort({ created_at: -1 });
+      .sort({ created_at: -1 })
+      .lean();
 
-    return offers.map((offer: any) => {
-      const srv = offer.serviceId;
-      const pos = offer.positionId;
+    return offers.map((offer) => {
+      const srv = offer.serviceId as unknown as PopulatedEntityRef | undefined;
+      const pos = offer.positionId as unknown as PopulatedEntityRef | undefined;
+      const creator = offer.creado_por as unknown as PopulatedEntityRef | undefined;
       return {
         id: offer._id.toString(),
-        serviceId: srv?._id?.toString() || offer.serviceId?.toString(),
+        serviceId: refToId(offer.serviceId),
         serviceName: srv?.nombre || 'Servicio Hospitalario',
-        positionId: pos?._id?.toString() || offer.positionId?.toString(),
+        positionId: refToId(offer.positionId),
         positionName: pos?.name || 'Cargo',
         status: offer.status,
-        expiresAt: offer.expiresAt?.toISOString?.() || offer.expiresAt,
-        fecha_inicio: offer.fecha_inicio?.toISOString?.() || offer.fecha_inicio,
-        fecha_termino: offer.fecha_termino?.toISOString?.() || offer.fecha_termino,
+        expiresAt:
+          offer.expiresAt instanceof Date
+            ? offer.expiresAt.toISOString()
+            : offer.expiresAt,
+        fecha_inicio:
+          offer.fecha_inicio instanceof Date
+            ? offer.fecha_inicio.toISOString()
+            : offer.fecha_inicio,
+        fecha_termino:
+          offer.fecha_termino instanceof Date
+            ? offer.fecha_termino.toISOString()
+            : offer.fecha_termino,
         tipo_turno: offer.tipo_turno,
         applicantsCount: countActiveApplicants(offer.applicants),
         applicants: offer.applicants,
-        id_saliente: offer.id_saliente?._id?.toString() || offer.id_saliente?.toString(),
-        nombre_saliente: offer.apellido_saliente ? `${offer.nombre_saliente} ${offer.apellido_saliente}` : offer.nombre_saliente,
+        id_saliente: refToId(offer.id_saliente),
+        nombre_saliente: offer.apellido_saliente
+          ? `${offer.nombre_saliente} ${offer.apellido_saliente}`
+          : offer.nombre_saliente,
         rut_saliente: offer.rut_saliente,
         motivo: offer.motivo,
         observaciones: offer.observaciones,
         awardedStaffId: offer.awardedStaffId?.toString(),
-        createdAt: offer.created_at?.toISOString?.() || offer.created_at,
-        createdBy: offer.creado_por ? `${offer.creado_por.firstName} ${offer.creado_por.lastName}` : 'Desconocido',
+        createdAt:
+          offer.created_at instanceof Date
+            ? offer.created_at.toISOString()
+            : offer.created_at,
+        createdBy:
+          creator && creator.firstName
+            ? `${creator.firstName} ${creator.lastName || ''}`.trim()
+            : 'Desconocido',
       };
     });
   }
 
   /**
    * Obtiene convocatorias abiertas para el PWA de Honorarios (Confidencialidad Hospitalaria).
-   * Oculta rut_saliente, nombre_saliente y motivo sensible.
+   * Exige funcionario activo, no eliminado y contractType === 'HONORARIO'.
+   * Oculta id_saliente, rut_saliente, nombre_saliente, apellido_saliente y motivo.
    */
   static async getOpenOffersForHonorario(staffId: string) {
-    const staff = await Staff.findById(staffId);
+    const staff = await Staff.findOne({ _id: staffId, isDeleted: false }).lean();
     if (!staff) {
-      const err: any = new Error('Funcionario no encontrado');
-      err.status = 404;
-      throw err;
+      throw new AppError(404, 'Funcionario no encontrado');
     }
 
-    const posId = (staff.positionId as any)?._id || staff.positionId;
+    if (!staff.isActive || staff.isDeleted || staff.contractType !== 'HONORARIO') {
+      throw new AppError(
+        403,
+        'Solo los funcionarios activos con contrato de Honorarios pueden acceder a la bolsa de reemplazos'
+      );
+    }
+
+    const posId = refToId(staff.positionId);
 
     const offers = await ReplacementOffer.find({
       positionId: posId,
       status: 'open',
-      expiresAt: { $gt: new Date() },
-    }).populate(['serviceId', 'positionId']);
+      expiresAt: { $gt: nowInChile().toDate() },
+    })
+      .populate(['serviceId', 'positionId'])
+      .lean();
 
-    return offers.map((offer: any) => {
-      const srv = offer.serviceId;
-      const pos = offer.positionId;
+    return offers.map((offer) => {
+      const srv = offer.serviceId as unknown as PopulatedEntityRef | undefined;
+      const pos = offer.positionId as unknown as PopulatedEntityRef | undefined;
       const hasApplied = offer.applicants?.some(
-        (a: any) => a.staffId?.toString() === staffId && a.status !== 'cancelled_by_staff'
+        (a) => a.staffId?.toString() === staffId && a.status !== 'cancelled_by_staff'
       );
 
       return {
         id: offer._id.toString(),
-        serviceId: srv?._id?.toString() || offer.serviceId?.toString(),
+        serviceId: refToId(offer.serviceId),
         serviceName: srv?.nombre || 'Servicio Hospitalario',
-        positionId: pos?._id?.toString() || offer.positionId?.toString(),
+        positionId: refToId(offer.positionId),
         positionName: pos?.name || 'Cargo',
         status: offer.status,
-        expiresAt: offer.expiresAt?.toISOString?.() || offer.expiresAt,
-        fecha_inicio: offer.fecha_inicio?.toISOString?.() || offer.fecha_inicio,
-        fecha_termino: offer.fecha_termino?.toISOString?.() || offer.fecha_termino,
+        expiresAt:
+          offer.expiresAt instanceof Date
+            ? offer.expiresAt.toISOString()
+            : offer.expiresAt,
+        fecha_inicio:
+          offer.fecha_inicio instanceof Date
+            ? offer.fecha_inicio.toISOString()
+            : offer.fecha_inicio,
+        fecha_termino:
+          offer.fecha_termino instanceof Date
+            ? offer.fecha_termino.toISOString()
+            : offer.fecha_termino,
         tipo_turno: offer.tipo_turno,
         applicantsCount: countActiveApplicants(offer.applicants),
-        hasApplied: !!hasApplied,
+        hasApplied: Boolean(hasApplied),
       };
     });
   }
@@ -179,13 +322,15 @@ export class ReplacementOfferService {
   static async getMyApplications(staffId: string) {
     const offers = await ReplacementOffer.find({
       'applicants.staffId': staffId,
-    }).populate(['serviceId', 'positionId']);
+    })
+      .populate(['serviceId', 'positionId'])
+      .lean();
 
-    return offers.map((offer: any) => {
-      const srv = offer.serviceId;
-      const pos = offer.positionId;
+    return offers.map((offer) => {
+      const srv = offer.serviceId as unknown as PopulatedEntityRef | undefined;
+      const pos = offer.positionId as unknown as PopulatedEntityRef | undefined;
       const myApp = offer.applicants?.find(
-        (a: any) => a.staffId?.toString() === staffId
+        (a) => a.staffId?.toString() === staffId
       );
 
       return {
@@ -193,8 +338,14 @@ export class ReplacementOfferService {
         serviceName: srv?.nombre || 'Servicio Hospitalario',
         positionName: pos?.name || 'Cargo',
         tipo_turno: offer.tipo_turno,
-        fecha_inicio: offer.fecha_inicio?.toISOString?.() || offer.fecha_inicio,
-        fecha_termino: offer.fecha_termino?.toISOString?.() || offer.fecha_termino,
+        fecha_inicio:
+          offer.fecha_inicio instanceof Date
+            ? offer.fecha_inicio.toISOString()
+            : offer.fecha_inicio,
+        fecha_termino:
+          offer.fecha_termino instanceof Date
+            ? offer.fecha_termino.toISOString()
+            : offer.fecha_termino,
         offerStatus: offer.status,
         myStatus: myApp?.status || 'pending',
         appliedAt: myApp?.appliedAt,
@@ -203,86 +354,119 @@ export class ReplacementOfferService {
   }
 
   /**
-   * Postula a una convocatoria abierta con pre-validación normativa.
+   * Postula atómicamente a una convocatoria abierta con pre-validación normativa.
    */
   static async applyToOffer(offerId: string, staffId: string) {
+    const now = nowInChile().toDate();
     const [offer, staff] = await Promise.all([
-      ReplacementOffer.findById(offerId),
-      Staff.findById(staffId),
+      ReplacementOffer.findById(offerId).lean(),
+      Staff.findOne({ _id: staffId, isDeleted: false }).lean(),
     ]);
 
     if (!offer) {
-      const err: any = new Error('Convocatoria no encontrada');
-      err.status = 404;
-      throw err;
+      throw new AppError(404, 'Convocatoria no encontrada');
     }
 
-    if (offer.status !== 'open' || new Date(offer.expiresAt) < new Date()) {
-      const err: any = new Error('La convocatoria no está abierta para postulaciones');
-      err.status = 400;
-      throw err;
+    if (offer.status !== 'open' || new Date(offer.expiresAt) <= now) {
+      throw new AppError(400, 'La convocatoria no está abierta para postulaciones');
     }
 
-    if (!staff || !staff.isActive) {
-      const err: any = new Error('Funcionario no habilitado');
-      err.status = 403;
-      throw err;
+    if (!staff || !staff.isActive || staff.isDeleted) {
+      throw new AppError(403, 'Funcionario no habilitado');
     }
 
     if (staff.contractType !== 'HONORARIO') {
-      const err: any = new Error('Solo los funcionarios con contrato de Honorarios pueden postular a la bolsa');
-      err.status = 400;
-      throw err;
+      throw new AppError(
+        400,
+        'Solo los funcionarios con contrato de Honorarios pueden postular a la bolsa'
+      );
     }
 
-    const staffPosId = (staff.positionId as any)?._id?.toString() || staff.positionId?.toString();
-    const offerPosId = (offer.positionId as any)?._id?.toString() || offer.positionId?.toString();
+    const staffPosId = refToId(staff.positionId);
+    const offerPosId = refToId(offer.positionId);
 
     if (staffPosId !== offerPosId) {
-      const err: any = new Error('Tu cargo no coincide con el perfil requerido en esta convocatoria');
-      err.status = 400;
-      throw err;
+      throw new AppError(
+        400,
+        'Tu cargo no coincide con el perfil requerido en esta convocatoria'
+      );
     }
 
-    // Comprobar si ya postuló
     const existingApplicant = offer.applicants?.find(
-      (a: any) => a.staffId?.toString() === staffId
+      (a) => a.staffId?.toString() === staffId
     );
 
     if (existingApplicant && existingApplicant.status !== 'cancelled_by_staff') {
-      const err: any = new Error('Ya tienes una postulación activa para esta convocatoria');
-      err.status = 400;
-      throw err;
+      throw new AppError(400, 'Ya tienes una postulación activa para esta convocatoria');
     }
 
-    // Pre-validación normativa: Comprobar que no tenga reemplazos activos superpuestos
+    // Pre-validación normativa: comprobar que no tenga reemplazos activos superpuestos
     const conflictingReplacements = await Replacement.find({
       id_entrante: staffId,
       fecha_inicio: { $lte: offer.fecha_termino },
       fecha_termino: { $gte: offer.fecha_inicio },
-      status: { $ne: 'anulado' },
-    });
+      status: { $nin: [...EXCLUDED_REPLACEMENT_STATUSES] },
+    })
+      .select('_id')
+      .lean();
 
     if (conflictingReplacements.length > 0) {
-      const err: any = new Error('Conflicto normativo: Ya tienes un turno asignado en las fechas de esta convocatoria');
-      err.status = 400;
-      throw err;
+      throw new AppError(
+        400,
+        'Conflicto normativo: Ya tienes un turno asignado en las fechas de esta convocatoria'
+      );
     }
 
-    if (existingApplicant) {
-      existingApplicant.status = 'pending';
-      existingApplicant.appliedAt = new Date();
-    } else {
-      offer.applicants.push({
-        staffId: new mongoose.Types.ObjectId(staffId),
-        appliedAt: new Date(),
-        status: 'pending',
-      });
+    const staffObjId = new mongoose.Types.ObjectId(staffId);
+
+    // Actualización condicional atómica para prevenir postulaciones duplicadas concurrentes
+    const updatedOffer =
+      existingApplicant?.status === 'cancelled_by_staff'
+        ? await ReplacementOffer.findOneAndUpdate(
+            {
+              _id: offerId,
+              status: 'open',
+              expiresAt: { $gt: now },
+              applicants: {
+                $elemMatch: { staffId: staffObjId, status: 'cancelled_by_staff' },
+              },
+            },
+            {
+              $set: {
+                'applicants.$.status': 'pending',
+                'applicants.$.appliedAt': now,
+              },
+            },
+            { new: true }
+          )
+        : await ReplacementOffer.findOneAndUpdate(
+            {
+              _id: offerId,
+              status: 'open',
+              expiresAt: { $gt: now },
+              'applicants.staffId': { $ne: staffObjId },
+            },
+            {
+              $push: {
+                applicants: {
+                  staffId: staffObjId,
+                  appliedAt: now,
+                  status: 'pending',
+                },
+              },
+            },
+            { new: true }
+          );
+
+    if (!updatedOffer) {
+      throw new AppError(
+        400,
+        'Ya tienes una postulación activa para esta convocatoria o la convocatoria ya cerró'
+      );
     }
 
-    await offer.save();
-
-    const activeCount = countActiveApplicants(offer.applicants);
+    const activeCount = countActiveApplicants(updatedOffer.applicants);
+    const serviceIdStr = refToId(updatedOffer.serviceId);
 
     // 1. Crear alerta operacional OPS-05 en MongoDB para la campana de jefatura
     const staffName = `${staff.firstName} ${staff.lastName}`.trim();
@@ -291,12 +475,12 @@ export class ReplacementOfferService {
         ruleId: 'OPS-05',
         severity: 'medium',
         category: 'operational',
-        serviceId: offer.serviceId,
+        serviceId: updatedOffer.serviceId,
         staffId: staff._id,
-        date: offer.fecha_inicio,
-        message: `Nuevo postulante a la bolsa de reemplazos: ${staffName} postuló a la convocatoria (${offer.tipo_turno}).`,
+        date: updatedOffer.fecha_inicio,
+        message: `Nuevo postulante a la bolsa de reemplazos: ${staffName} postuló a la convocatoria (${updatedOffer.tipo_turno}).`,
         context: {
-          offerId: offer._id.toString(),
+          offerId: updatedOffer._id.toString(),
           applicantStaffId: staff._id.toString(),
           applicantName: staffName,
           applicantsCount: activeCount,
@@ -307,18 +491,20 @@ export class ReplacementOfferService {
       // 2. Emitir notificación de alerta en tiempo real (campana)
       let serviceName: string | undefined;
       try {
-        const srv = await Service.findById(offer.serviceId).select('nombre');
+        const srv = await Service.findById(updatedOffer.serviceId).select('nombre');
         serviceName = srv?.nombre;
-      } catch {
-        // ignore
+      } catch (srvErr) {
+        logger.warn(
+          `[ReplacementOffer] No se pudo resolver nombre de servicio ${serviceIdStr}: ${srvErr}`
+        );
       }
 
-      socketService.emitAlertNew(offer.serviceId.toString(), {
+      socketService.emitAlertNew(serviceIdStr, {
         id: alert._id.toString(),
         ruleId: 'OPS-05',
         severity: 'medium',
         category: 'operational',
-        serviceId: offer.serviceId.toString(),
+        serviceId: serviceIdStr,
         serviceName,
         staffId: staff._id.toString(),
         staffName,
@@ -330,9 +516,9 @@ export class ReplacementOfferService {
       logger.warn(`[ReplacementOffer] Error al crear alerta OPS-05: ${alertErr}`);
     }
 
-    // 3. Emitir evento en tiempo real para que el contador de postulantes en la vista de bolsa aumente automáticamente
-    socketService.emitOfferApplied(offer.serviceId.toString(), {
-      offerId: offer._id.toString(),
+    // 3. Emitir evento en tiempo real para actualizar contador de postulantes
+    socketService.emitOfferApplied(serviceIdStr, {
+      offerId: updatedOffer._id.toString(),
       applicantsCount: activeCount,
     });
 
@@ -343,51 +529,52 @@ export class ReplacementOfferService {
   }
 
   /**
-   * Cancela voluntariamente la postulación activa del honorario.
+   * Cancela voluntariamente y de forma atómica la postulación activa del honorario.
    */
   static async withdrawApplication(offerId: string, staffId: string) {
-    const offer = await ReplacementOffer.findById(offerId);
-    if (!offer) {
-      const err: any = new Error('Convocatoria no encontrada');
-      err.status = 404;
-      throw err;
-    }
+    const staffObjId = new mongoose.Types.ObjectId(staffId);
 
-    const applicant = offer.applicants?.find(
-      (a: any) => a.staffId?.toString() === staffId
+    const updatedOffer = await ReplacementOffer.findOneAndUpdate(
+      {
+        _id: offerId,
+        applicants: {
+          $elemMatch: { staffId: staffObjId, status: 'pending' },
+        },
+      },
+      {
+        $set: { 'applicants.$.status': 'cancelled_by_staff' },
+      },
+      { new: true }
     );
 
-    if (!applicant || applicant.status !== 'pending') {
-      const err: any = new Error('No tienes una postulación pendiente para cancelar');
-      err.status = 400;
-      throw err;
+    if (!updatedOffer) {
+      const exists = await ReplacementOffer.findById(offerId).select('_id').lean();
+      if (!exists) {
+        throw new AppError(404, 'Convocatoria no encontrada');
+      }
+      throw new AppError(400, 'No tienes una postulación pendiente para cancelar');
     }
 
-    applicant.status = 'cancelled_by_staff';
-    await offer.save();
+    const activeCount = countActiveApplicants(updatedOffer.applicants);
+    const serviceIdStr = refToId(updatedOffer.serviceId);
 
-    const activeCount = countActiveApplicants(offer.applicants);
-    const serviceIdStr = (offer.serviceId as any)?._id?.toString() || offer.serviceId?.toString();
-
-    // 1. Emitir evento en tiempo real para que el contador de postulantes se descuente (ej: de 1 a 0)
     if (serviceIdStr) {
       socketService.emitOfferApplied(serviceIdStr, {
-        offerId: offer._id.toString(),
+        offerId: updatedOffer._id.toString(),
         applicantsCount: activeCount,
       });
 
       socketService.emitOfferWithdrawnConflict(serviceIdStr, {
-        offerId: offer._id.toString(),
+        offerId: updatedOffer._id.toString(),
         staffId,
         applicantsCount: activeCount,
       });
 
-      // 2. Si existía una alerta OPS-05 activa para esta postulación, resolverla y emitir actualización
       try {
         const activeAlert = await Alert.findOne({
           ruleId: 'OPS-05',
-          'context.offerId': offer._id.toString(),
-          staffId: staffId,
+          'context.offerId': updatedOffer._id.toString(),
+          staffId,
           status: 'active',
         });
         if (activeAlert) {
@@ -410,214 +597,337 @@ export class ReplacementOfferService {
   }
 
   /**
-   * Adjudica atómicamente la convocatoria a un postulante y aplica el retiro en cascada.
+   * Adjudica atómicamente la convocatoria dentro de una transacción Mongoose (CAS + creación de Replacement + retiro en cascada).
    */
   static async awardOffer(offerId: string, targetStaffId: string, awardedBy: string) {
-    const offer = await ReplacementOffer.findById(offerId);
-    if (!offer) {
-      const err: any = new Error('Convocatoria no encontrada');
-      err.status = 404;
-      throw err;
-    }
+    const winnerObjId = new mongoose.Types.ObjectId(targetStaffId);
+    const awardedByObjId = new mongoose.Types.ObjectId(awardedBy);
 
-    if (offer.status !== 'open' && offer.status !== 'finalized') {
-      const err: any = new Error('La convocatoria no está en estado adjudicable');
-      err.status = 400;
-      throw err;
-    }
+    let committedResult: {
+      offerIdStr: string;
+      serviceIdStr: string;
+      tipoTurno: string;
+      fechaInicio: Date;
+      fechaTermino: Date;
+      winnerIdStr: string;
+      replacementId: mongoose.Types.ObjectId;
+      idNegocio: string;
+      withdrawnNotifications: Array<{ serviceId: string; offerId: string }>;
+    } | null = null;
 
-    const winningApplicant = offer.applicants?.find(
-      (a: any) => a.staffId?.toString() === targetStaffId
-    );
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const now = nowInChile().toDate();
+        const withdrawnNotifications: Array<{ serviceId: string; offerId: string }> = [];
 
-    if (!winningApplicant || winningApplicant.status !== 'pending') {
-      const err: any = new Error('El funcionario seleccionado no es un postulante activo');
-      err.status = 400;
-      throw err;
-    }
+        const winnerStaff = await Staff.findOne({
+          _id: targetStaffId,
+          isDeleted: false,
+        }).session(session);
 
-    const winnerStaff = await Staff.findById(targetStaffId);
-    if (!winnerStaff) {
-      const err: any = new Error('Funcionario adjudicado no encontrado');
-      err.status = 404;
-      throw err;
-    }
+        if (!winnerStaff) {
+          throw new AppError(404, 'Funcionario adjudicado no encontrado');
+        }
 
-    // 1. Marcar la oferta como adjudicada
-    offer.status = 'filled';
-    offer.awardedStaffId = new mongoose.Types.ObjectId(targetStaffId);
-    offer.awardedAt = new Date();
+        // 1. Transición CAS atómica sobre la oferta ganadora
+        const updatedOffer = await ReplacementOffer.findOneAndUpdate(
+          {
+            _id: offerId,
+            status: { $in: ['open', 'finalized'] },
+            applicants: {
+              $elemMatch: { staffId: winnerObjId, status: 'pending' },
+            },
+          },
+          {
+            $set: {
+              status: 'filled',
+              awardedStaffId: winnerObjId,
+              awardedAt: now,
+            },
+          },
+          { new: true, session }
+        );
 
-    offer.applicants.forEach((a: any) => {
-      if (a.staffId?.toString() === targetStaffId) {
-        a.status = 'selected';
-      } else if (a.status === 'pending') {
-        a.status = 'not_selected';
-      }
-    });
+        if (!updatedOffer) {
+          const exists = await ReplacementOffer.findById(offerId)
+            .select('_id')
+            .session(session)
+            .lean();
+          if (!exists) {
+            throw new AppError(404, 'Convocatoria no encontrada');
+          }
+          throw new AppError(
+            409,
+            'La convocatoria ya fue adjudicada o el postulante no está activo'
+          );
+        }
 
-    // 2. Crear el registro formal en Replacement
-    const year = new Date(offer.fecha_inicio).getFullYear();
-    const id_negocio = `REP-${year}-${offer._id.toString().slice(-4).toUpperCase()}`;
+        updatedOffer.applicants.forEach((a) => {
+          if (a.staffId?.toString() === targetStaffId) {
+            a.status = 'selected';
+          } else if (a.status === 'pending') {
+            a.status = 'not_selected';
+          }
+        });
 
-    const now = new Date();
-    const initialStatus =
-      new Date(offer.fecha_inicio).getTime() <= now.getTime()
-        ? 'EN CURSO'
-        : 'PENDIENTE';
+        // 2. Crear el registro formal en Replacement dentro de la misma transacción
+        const { year } = getChileMonthYear(updatedOffer.fecha_inicio);
+        const id_negocio = `REP-${year}-${updatedOffer._id.toString().slice(-4).toUpperCase()}`;
 
-    let turnTypeId = offer.turn_type_id;
-    let snapshotSecuencia = offer.snapshot_secuencia;
+        const initialStatus =
+          new Date(updatedOffer.fecha_inicio).getTime() <= now.getTime()
+            ? 'EN CURSO'
+            : 'PENDIENTE';
 
-    if (!snapshotSecuencia || snapshotSecuencia.length === 0) {
-      const { default: TurnTypeModel } = await import('../models/turn-type.model');
-      const turnTypeDoc = await TurnTypeModel.findOne({
-        nombre: {
-          $regex: new RegExp(`^${escapeRegex(offer.tipo_turno || '')}$`, 'i'),
-        },
-        deleted_at: null,
+        let turnTypeId = updatedOffer.turn_type_id;
+        let snapshotSecuencia = updatedOffer.snapshot_secuencia;
+
+        if (!snapshotSecuencia || snapshotSecuencia.length === 0) {
+          const { default: TurnTypeModel } = await import('../models/turn-type.model');
+          const turnTypeQuery = TurnTypeModel.findOne({
+            nombre: {
+              $regex: new RegExp(`^${escapeRegex(updatedOffer.tipo_turno || '')}$`, 'i'),
+            },
+            deleted_at: null,
+          });
+          const turnTypeDoc =
+            typeof (turnTypeQuery as { session?: (s: mongoose.ClientSession) => unknown }).session === 'function'
+              ? await turnTypeQuery.session(session)
+              : await turnTypeQuery;
+          if (turnTypeDoc) {
+            turnTypeId = turnTypeDoc._id as mongoose.Types.ObjectId;
+            const turnTypeObj = turnTypeDoc.toObject();
+            snapshotSecuencia =
+              turnTypeObj.secuencia?.map((item: {
+                dia: number;
+                turno_entrada?: string;
+                turno_salida?: string;
+                es_libre: boolean;
+                sigla: string;
+                color?: string;
+              }) => {
+                const { color: _color, ...rest } = item;
+                return rest;
+              }) || [];
+            updatedOffer.turn_type_id = turnTypeId;
+            updatedOffer.snapshot_secuencia = snapshotSecuencia;
+          }
+        }
+
+        const createdReplacements = await Replacement.create(
+          [
+            {
+              id_negocio,
+              id_saliente: updatedOffer.id_saliente,
+              rut_saliente: updatedOffer.rut_saliente,
+              nombre_saliente: updatedOffer.nombre_saliente,
+              apellido_saliente: updatedOffer.apellido_saliente,
+              id_entrante: winnerStaff._id,
+              rut_entrante: winnerStaff.rut,
+              nombre_entrante: winnerStaff.firstName,
+              apellido_entrante: winnerStaff.lastName,
+              servicio: updatedOffer.serviceId,
+              fecha_inicio: updatedOffer.fecha_inicio,
+              fecha_termino: updatedOffer.fecha_termino,
+              motivo: updatedOffer.motivo,
+              observaciones: updatedOffer.observaciones,
+              tipo_turno: updatedOffer.tipo_turno,
+              turn_type_id: turnTypeId,
+              snapshot_secuencia: snapshotSecuencia,
+              creado_por: awardedByObjId,
+              status: initialStatus,
+            },
+          ],
+          { session }
+        );
+
+        const replacement = Array.isArray(createdReplacements)
+          ? createdReplacements[0]
+          : createdReplacements;
+
+        updatedOffer.replacementId = replacement._id as mongoose.Types.ObjectId;
+        await updatedOffer.save({ session });
+
+        // 3. Retiro en cascada de ofertas conflictivas dentro de la misma transacción
+        const conflictingOffers = await ReplacementOffer.find({
+          _id: { $ne: updatedOffer._id },
+          status: 'open',
+          applicants: {
+            $elemMatch: { staffId: winnerObjId, status: 'pending' },
+          },
+        }).session(session);
+
+        const offerStart = new Date(updatedOffer.fecha_inicio).getTime();
+        const offerEnd = new Date(updatedOffer.fecha_termino).getTime();
+        const twelveHoursMs = 12 * 60 * 60 * 1000;
+
+        for (const other of conflictingOffers) {
+          const otherStart = new Date(other.fecha_inicio).getTime();
+          const otherEnd = new Date(other.fecha_termino).getTime();
+
+          const isOverlap = otherStart <= offerEnd && otherEnd >= offerStart;
+          const isRestConflict =
+            Math.abs(otherStart - offerEnd) < twelveHoursMs ||
+            Math.abs(offerStart - otherEnd) < twelveHoursMs;
+
+          if (isOverlap || isRestConflict) {
+            const applicantToWithdraw = other.applicants?.find(
+              (a) => a.staffId?.toString() === targetStaffId && a.status === 'pending'
+            );
+            if (applicantToWithdraw) {
+              applicantToWithdraw.status = 'withdrawn_conflict';
+              await other.save({ session });
+              withdrawnNotifications.push({
+                serviceId: refToId(other.serviceId),
+                offerId: other._id.toString(),
+              });
+            }
+          }
+        }
+
+        committedResult = {
+          offerIdStr: updatedOffer._id.toString(),
+          serviceIdStr: refToId(updatedOffer.serviceId),
+          tipoTurno: updatedOffer.tipo_turno,
+          fechaInicio: updatedOffer.fecha_inicio,
+          fechaTermino: updatedOffer.fecha_termino,
+          winnerIdStr: winnerStaff._id.toString(),
+          replacementId: replacement._id as mongoose.Types.ObjectId,
+          idNegocio: id_negocio,
+          withdrawnNotifications,
+        };
       });
-      if (turnTypeDoc) {
-        turnTypeId = turnTypeDoc._id;
-        snapshotSecuencia = turnTypeDoc.toObject().secuencia?.map(({ color, ...rest }: any) => rest) || [];
-        offer.turn_type_id = turnTypeId;
-        offer.snapshot_secuencia = snapshotSecuencia;
-      }
+    } finally {
+      await session.endSession();
     }
 
-    const replacement = await Replacement.create({
-      id_negocio,
-      id_saliente: offer.id_saliente,
-      rut_saliente: offer.rut_saliente,
-      nombre_saliente: offer.nombre_saliente,
-      apellido_saliente: offer.apellido_saliente,
-      id_entrante: winnerStaff._id,
-      rut_entrante: winnerStaff.rut,
-      nombre_entrante: winnerStaff.firstName,
-      apellido_entrante: winnerStaff.lastName,
-      servicio: offer.serviceId,
-      fecha_inicio: offer.fecha_inicio,
-      fecha_termino: offer.fecha_termino,
-      motivo: offer.motivo,
-      observaciones: offer.observaciones,
-      tipo_turno: offer.tipo_turno,
-      turn_type_id: turnTypeId,
-      snapshot_secuencia: snapshotSecuencia,
-      creado_por: new mongoose.Types.ObjectId(awardedBy),
-      status: initialStatus,
-    });
+    if (!committedResult) {
+      throw new AppError(500, 'No se pudo completar la transacción de adjudicación');
+    }
 
-    offer.replacementId = replacement._id;
-    await offer.save();
+    const resultData = committedResult as {
+      offerIdStr: string;
+      serviceIdStr: string;
+      tipoTurno: string;
+      fechaInicio: Date;
+      fechaTermino: Date;
+      winnerIdStr: string;
+      replacementId: mongoose.Types.ObjectId;
+      idNegocio: string;
+      withdrawnNotifications: Array<{ serviceId: string; offerId: string }>;
+    };
 
-    await delPattern('replacements:*');
-    if (replacement.servicio) {
-      const dashboardService = (await import('./dashboard.service')).default;
-      await dashboardService.invalidateDashboardCache(replacement.servicio.toString());
-      const alertService = (await import('./alert.service')).default;
-      alertService
-        .evaluateForStaff(
-          winnerStaff._id.toString(),
-          replacement.servicio.toString(),
-          replacement.fecha_inicio
-        )
-        .catch((err) => console.error('Error evaluating alerts on award:', err));
+    // ==================== POST-COMMIT (FUERA DE SESSION) ====================
+    try {
+      await delPattern('replacements:*');
+    } catch (cacheErr) {
+      logger.warn(`[ReplacementOffer] Error invalidando caché replacements:*: ${cacheErr}`);
+    }
+
+    if (resultData.serviceIdStr) {
+      try {
+        const dashboardService = (await import('./dashboard.service')).default;
+        await dashboardService.invalidateDashboardCache(resultData.serviceIdStr);
+      } catch (dashErr) {
+        logger.warn(`[ReplacementOffer] Error invalidando caché dashboard: ${dashErr}`);
+      }
+
+      try {
+        const alertService = (await import('./alert.service')).default;
+        alertService
+          .evaluateForStaff(
+            resultData.winnerIdStr,
+            resultData.serviceIdStr,
+            resultData.fechaInicio
+          )
+          .catch((err) =>
+            logger.error('[ReplacementOffer] Error evaluando alertas tras adjudicación:', err)
+          );
+      } catch (alertImportErr) {
+        logger.error(
+          '[ReplacementOffer] Error cargando AlertService tras adjudicación:',
+          alertImportErr
+        );
+      }
     }
 
     let serviceName: string | undefined;
     try {
-      const srv = await Service.findById(offer.serviceId).select('nombre');
+      const srv = await Service.findById(resultData.serviceIdStr).select('nombre');
       serviceName = srv?.nombre;
-    } catch {
-      // ignore
+    } catch (srvErr) {
+      logger.warn(
+        `[ReplacementOffer] No se pudo obtener nombre de servicio ${resultData.serviceIdStr}: ${srvErr}`
+      );
     }
 
-    socketService.emitOfferAwarded(winnerStaff._id.toString(), {
-      offerId: offer._id.toString(),
-      replacementId: replacement._id.toString(),
-      staffId: winnerStaff._id.toString(),
-      serviceId: offer.serviceId.toString(),
+    socketService.emitOfferAwarded(resultData.winnerIdStr, {
+      offerId: resultData.offerIdStr,
+      replacementId: resultData.replacementId.toString(),
+      staffId: resultData.winnerIdStr,
+      serviceId: resultData.serviceIdStr,
       serviceName,
-      tipo_turno: offer.tipo_turno,
-      fecha_inicio: offer.fecha_inicio,
-      fecha_termino: offer.fecha_termino,
-      message: `¡Felicitaciones! Has sido adjudicado/a para el reemplazo en ${serviceName || 'Servicio'} (${offer.tipo_turno}). Revisa tus turnos en el calendario.`,
+      tipo_turno: resultData.tipoTurno,
+      fecha_inicio: resultData.fechaInicio,
+      fecha_termino: resultData.fechaTermino,
+      message: `¡Felicitaciones! Has sido adjudicado/a para el reemplazo en ${serviceName || 'Servicio'} (${resultData.tipoTurno}). Revisa tus turnos en el calendario.`,
     });
 
-    socketService.emitTurnUpdate(winnerStaff._id.toString());
+    socketService.emitTurnUpdate(resultData.winnerIdStr);
 
-    // 3. Retiro en Cascada: buscar otras ofertas abiertas donde targetStaffId figure como postulante
-    const conflictingOffers = await ReplacementOffer.find({
-      _id: { $ne: offer._id },
-      status: 'open',
-      'applicants.staffId': targetStaffId,
-      'applicants.status': 'pending',
-    });
-
-    for (const other of conflictingOffers) {
-      // Comprobamos colisión temporal o de descanso continuo
-      const otherStart = new Date(other.fecha_inicio).getTime();
-      const otherEnd = new Date(other.fecha_termino).getTime();
-      const offerStart = new Date(offer.fecha_inicio).getTime();
-      const offerEnd = new Date(offer.fecha_termino).getTime();
-
-      // Conflicto de superposición o descanso insuficiente (< 12 hrs entre turnos)
-      const twelveHoursMs = 12 * 60 * 60 * 1000;
-      const isOverlap = otherStart <= offerEnd && otherEnd >= offerStart;
-      const isRestConflict =
-        Math.abs(otherStart - offerEnd) < twelveHoursMs ||
-        Math.abs(offerStart - otherEnd) < twelveHoursMs;
-
-      if (isOverlap || isRestConflict) {
-        const applicantToWithdraw = other.applicants?.find(
-          (a: any) => a.staffId?.toString() === targetStaffId
-        );
-        if (applicantToWithdraw) {
-          applicantToWithdraw.status = 'withdrawn_conflict';
-          await other.save();
-
-          socketService.emitOfferWithdrawnConflict(other.serviceId.toString(), {
-            offerId: other._id.toString(),
-            staffId: targetStaffId,
-            reason: 'Adjudicación en otra convocatoria colisionante',
-          });
-        }
-      }
+    for (const notification of resultData.withdrawnNotifications) {
+      socketService.emitOfferWithdrawnConflict(notification.serviceId, {
+        offerId: notification.offerId,
+        staffId: targetStaffId,
+        reason: 'Adjudicación en otra convocatoria colisionante',
+      });
     }
 
     return {
       success: true,
       message: 'Convocatoria adjudicada y reemplazo creado formalmente',
-      replacementId: replacement._id,
-      id_negocio,
+      replacementId: resultData.replacementId,
+      id_negocio: resultData.idNegocio,
     };
   }
 
   /**
-   * Anula una convocatoria por parte de la jefatura.
+   * Anula atómicamente una convocatoria por parte de la jefatura.
    */
-  static async cancelOffer(offerId: string, cancelledBy: string, reason?: string) {
-    const offer = await ReplacementOffer.findById(offerId);
-    if (!offer) {
-      const err: any = new Error('Convocatoria no encontrada');
-      err.status = 404;
-      throw err;
+  static async cancelOffer(offerId: string, _cancelledBy: string, reason?: string) {
+    const existing = await ReplacementOffer.findById(offerId)
+      .select('status observaciones')
+      .lean();
+    if (!existing) {
+      throw new AppError(404, 'Convocatoria no encontrada');
     }
 
-    if (offer.status === 'filled') {
-      const err: any = new Error('No se puede cancelar una convocatoria ya adjudicada');
-      err.status = 400;
-      throw err;
+    if (existing.status === 'filled') {
+      throw new AppError(400, 'No se puede cancelar una convocatoria ya adjudicada');
     }
 
-    offer.status = 'cancelled';
+    if (existing.status === 'cancelled') {
+      throw new AppError(400, 'La convocatoria ya se encuentra cancelada');
+    }
+
+    const updateSet: Record<string, string> = { status: 'cancelled' };
     if (reason) {
-      offer.observaciones = `${offer.observaciones || ''} [Cancelada: ${reason}]`.trim();
+      updateSet.observaciones = `${existing.observaciones || ''} [Cancelada: ${reason}]`.trim();
     }
-    await offer.save();
 
-    socketService.emitOfferCancelled(offer.serviceId.toString(), {
-      offerId: offer._id.toString(),
+    const updatedOffer = await ReplacementOffer.findOneAndUpdate(
+      { _id: offerId, status: { $nin: ['filled', 'cancelled'] } },
+      { $set: updateSet },
+      { new: true }
+    );
+
+    if (!updatedOffer) {
+      throw new AppError(409, 'La convocatoria ya fue adjudicada o cancelada');
+    }
+
+    socketService.emitOfferCancelled(refToId(updatedOffer.serviceId), {
+      offerId: updatedOffer._id.toString(),
       status: 'cancelled',
     });
 
@@ -628,38 +938,40 @@ export class ReplacementOfferService {
   }
 
   /**
-   * Procesa la expiración de una oferta (invocado por el worker BullMQ al vencer expiresAt).
+   * Procesa de forma idempotente la expiración de una oferta (invocado por el worker BullMQ).
+   * Transición CAS open -> finalized primero; si tiene 0 postulantes activos, emite alerta OPS-04 high.
    */
   static async processOfferExpiration(offerId: string) {
-    const offer = await ReplacementOffer.findById(offerId);
-    if (!offer || offer.status !== 'open') {
+    const offer = await ReplacementOffer.findOneAndUpdate(
+      { _id: offerId, status: 'open' },
+      { $set: { status: 'finalized' } },
+      { new: true }
+    );
+
+    if (!offer) {
       return;
     }
 
-    offer.status = 'finalized';
-
-    const applicantsCount = offer.applicants?.length || 0;
-    
-    const isDesierta = applicantsCount === 0;
-    const alertMessage = isDesierta
-      ? `Convocatoria de reemplazo para ${offer.tipo_turno} finalizó desierta (0 postulantes). Requiere búsqueda activa.`
-      : `Convocatoria de reemplazo para ${offer.tipo_turno} finalizada. Tienes ${applicantsCount} postulante(s) pendiente(s) de asignación.`;
-    
-    const severity = isDesierta ? 'high' : 'medium';
-
-    if (isDesierta) {
-      logger.warn(`[ReplacementOffer] Convocatoria ${offerId} finalizó desierta (0 postulantes).`);
-    } else {
-      logger.info(`[ReplacementOffer] Convocatoria ${offerId} finalizada con ${applicantsCount} postulante(s).`);
+    const activeApplicantsCount = countActiveApplicants(offer.applicants);
+    if (activeApplicantsCount > 0) {
+      logger.info(
+        `[ReplacementOffer] Convocatoria ${offerId} finalizada con ${activeApplicantsCount} postulante(s) activo(s).`
+      );
+      return;
     }
-      
+
+    logger.warn(
+      `[ReplacementOffer] Convocatoria ${offerId} finalizó desierta (0 postulantes activos).`
+    );
+
+    const serviceIdStr = refToId(offer.serviceId);
     const alert = await Alert.create({
       ruleId: 'OPS-04',
-      severity: severity,
+      severity: 'high',
       category: 'operational',
       serviceId: offer.serviceId,
       date: offer.fecha_inicio,
-      message: alertMessage,
+      message: `Convocatoria de reemplazo para ${offer.tipo_turno} finalizó desierta (0 postulantes). Requiere búsqueda activa.`,
       context: {
         offerId: offer._id.toString(),
         tipo_turno: offer.tipo_turno,
@@ -667,19 +979,17 @@ export class ReplacementOfferService {
       status: 'active',
     });
 
-    socketService.emitAlertNew(offer.serviceId.toString(), {
+    socketService.emitAlertNew(serviceIdStr, {
       id: alert._id.toString(),
       ruleId: 'OPS-04',
-      severity: severity,
+      severity: 'high',
       category: 'operational',
-      serviceId: offer.serviceId.toString(),
+      serviceId: serviceIdStr,
       message: alert.message,
       context: alert.context,
       status: 'active',
       createdAt: new Date().toISOString(),
     });
-
-    await offer.save();
   }
 }
 
