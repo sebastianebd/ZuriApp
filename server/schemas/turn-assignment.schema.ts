@@ -28,3 +28,11 @@ export const updateTurnAssignmentSchema = z.object({
     end_date: z.string().datetime().optional(),
   }),
 });
+
+export const getTurnAssignmentsQuerySchema = z.object({
+  query: z.object({
+    staffId: z.string().trim().min(1).optional(),
+    user_id: z.string().trim().min(1).optional(),
+    service: z.string().trim().min(1).optional(),
+  }),
+});

@@ -10,6 +10,7 @@ import { validateSchema } from "../../middleware/validate.middleware";
 import {
   createTurnAssignmentSchema,
   updateTurnAssignmentSchema,
+  getTurnAssignmentsQuerySchema,
 } from "../../schemas/turn-assignment.schema";
 
 import authMiddleware, {
@@ -25,7 +26,12 @@ router.use(authMiddleware);
 // Nota: Se requieren permisos granulares para cada acción debido a la sensibilidad
 // de alterar la planificación operativa.
 
-router.get("/", requirePermission("shifts.view"), getAssignments);
+router.get(
+  "/",
+  requirePermission("shifts.view"),
+  validateSchema(getTurnAssignmentsQuerySchema),
+  getAssignments,
+);
 router.get("/:id", requirePermission("shifts.view"), validateObjectId(), getAssignmentById);
 
 router.post(

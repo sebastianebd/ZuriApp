@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { toTitleCase } from "../utils/formatters";
+import { REPLACEMENT_STATUS_VALUES } from "../models/replacement.model";
 
 // --- Validadores Reutilizables ---
 // Estandarizamos la validación de ObjectIDs de MongoDB para consistencia en todos los esquemas.
@@ -42,9 +43,7 @@ export const createReplacementSchema = z.object({
       fecha_inicio: z.coerce.date(),
       fecha_termino: z.coerce.date(),
       servicio: z.string().min(1),
-      status: z
-        .enum(["PENDIENTE", "APROBADO", "RECHAZADO", "FINALIZADO", "ANULADO"])
-        .optional(),
+      status: z.enum(REPLACEMENT_STATUS_VALUES).optional(),
       creado_por: objectIdSchema,
       corte_anticipado: z.boolean().optional(),
     })
@@ -76,9 +75,7 @@ export const updateReplacementSchema = z.object({
       servicio: z.string().min(1).optional(),
       fecha_inicio: z.coerce.date().optional(),
       fecha_termino: z.coerce.date().optional(),
-      status: z
-        .enum(["PENDIENTE", "APROBADO", "RECHAZADO", "FINALIZADO", "ANULADO"])
-        .optional(),
+      status: z.enum(REPLACEMENT_STATUS_VALUES).optional(),
       // Flexibilidad para actualizaciones parciales (PATCH)
       // Permitimos modificar campos específicos sin re-enviar todo el payload.
     })
@@ -108,5 +105,52 @@ export const substitutionSchema = z.object({
       // Campos como status o creado_por se infieren del contexto de la solicitud o del usuario autenticado,
       // por lo que no se exigen explícitamente en el payload de este endpoint específico.
     }),
+  }),
+});
+
+export const finalizeReplacementSchema = z.object({
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z
+    .object({
+      fecha_termino: z.coerce.date().optional(),
+    })
+    .optional()
+    .default({}),
+});
+
+export const getReplacementsQuerySchema = z.object({
+  query: z.object({
+    page: z.coerce.number().int().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional(),
+    servicio: z.string().trim().optional(),
+    status: z.string().trim().optional(),
+    motivo: z.string().trim().optional(),
+    search: z.string().trim().optional(),
+    rutSaliente: z.string().trim().optional(),
+    rutEntrante: z.string().trim().optional(),
+    fechaInicio: z.string().trim().optional(),
+    fechaFin: z.string().trim().optional(),
+  }),
+});
+
+export const getGridReplacementsQuerySchema = z.object({
+  query: z.object({
+    servicio: z.string().trim().optional(),
+    fechaInicio: z.string().trim().optional(),
+    fechaFin: z.string().trim().optional(),
+  }),
+});
+
+export const getHistorialPaginadoQuerySchema = z.object({
+  query: z.object({
+    pagina: z.coerce.number().int().min(1).optional(),
+    limite: z.coerce.number().int().min(1).max(100).optional(),
+    servicio: z.string().trim().optional(),
+    rutSaliente: z.string().trim().optional(),
+    rutEntrante: z.string().trim().optional(),
+    fechaInicio: z.string().trim().optional(),
+    fechaFin: z.string().trim().optional(),
   }),
 });

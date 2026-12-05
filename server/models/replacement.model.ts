@@ -1,5 +1,34 @@
 import mongoose, { Schema, Document } from "mongoose";
 import Counter from "./counter.model";
+import logger from "../config/logger.config";
+
+export const REPLACEMENT_STATUS = {
+  PENDIENTE: "PENDIENTE",
+  CONFIRMADO: "CONFIRMADO",
+  RECHAZADO: "RECHAZADO",
+  CANCELADO: "CANCELADO",
+  ANULADO: "ANULADO",
+  FINALIZADO: "FINALIZADO",
+  EN_CURSO: "EN CURSO",
+  INTERRUMPIDO: "INTERRUMPIDO",
+} as const;
+
+export const REPLACEMENT_STATUS_VALUES = [
+  REPLACEMENT_STATUS.PENDIENTE,
+  REPLACEMENT_STATUS.CONFIRMADO,
+  REPLACEMENT_STATUS.RECHAZADO,
+  REPLACEMENT_STATUS.CANCELADO,
+  REPLACEMENT_STATUS.ANULADO,
+  REPLACEMENT_STATUS.FINALIZADO,
+  REPLACEMENT_STATUS.EN_CURSO,
+  REPLACEMENT_STATUS.INTERRUMPIDO,
+] as const;
+
+export const EXCLUDED_REPLACEMENT_STATUSES = [
+  REPLACEMENT_STATUS.ANULADO,
+  REPLACEMENT_STATUS.CANCELADO,
+  REPLACEMENT_STATUS.RECHAZADO,
+] as const;
 
 export type AusenciaSalienteMotivo =
   | 'LICENCIA_MEDICA'
@@ -143,17 +172,8 @@ const replacementSchema: Schema = new Schema(
     ],
     status: {
       type: String,
-      enum: [
-        "PENDIENTE",
-        "CONFIRMADO",
-        "RECHAZADO",
-        "CANCELADO",
-        "ANULADO",
-        "FINALIZADO",
-        "EN CURSO",
-        "INTERRUMPIDO",
-      ],
-      default: "PENDIENTE",
+      enum: REPLACEMENT_STATUS_VALUES,
+      default: REPLACEMENT_STATUS.PENDIENTE,
     },
     creado_por: {
       type: Schema.Types.ObjectId,
@@ -186,11 +206,11 @@ replacementSchema.pre<IReplacement>("save", async function (next) {
         { new: true, upsert: true },
       );
       this.id_negocio = `RPL-${counter.seq}`;
-      console.log(`Generated ID for replacement: ${this.id_negocio}`);
+      logger.info(`Generated ID for replacement: ${this.id_negocio}`);
       next();
-    } catch (error: any) {
-      console.error("Error generating counter:", error);
-      next(error);
+    } catch (error: unknown) {
+      logger.error("Error generating counter:", error);
+      next(error as Error);
     }
   } else {
     next();

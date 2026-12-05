@@ -6,18 +6,22 @@ import mongoose from "mongoose";
 // Mock de Dependencias:
 // Mockeamos totalmente el modelo Mongoose 'Reemplazo' y 'TurnType' para que las pruebas unitarias
 // no dependan de una conexión a base de datos.
-vi.mock("../../models/replacement.model", () => ({
-  default: Object.assign(
-    vi.fn(), // Constructor
-    {
-      find: vi.fn(),
-      findById: vi.fn(),
-      findByIdAndUpdate: vi.fn(),
-      countDocuments: vi.fn(),
-    },
-  ),
-  REPLACEMENT_AUDIT_FIELDS: [],
-}));
+vi.mock("../../models/replacement.model", async (importOriginal) => {
+  const actual: any = await importOriginal();
+  return {
+    ...actual,
+    default: Object.assign(
+      vi.fn(), // Constructor
+      {
+        find: vi.fn(),
+        findById: vi.fn(),
+        findByIdAndUpdate: vi.fn(),
+        countDocuments: vi.fn(),
+      },
+    ),
+    REPLACEMENT_AUDIT_FIELDS: [],
+  };
+});
 vi.mock("../../models/turn-type.model", () => ({
   default: {
     findOne: vi.fn(),
@@ -206,7 +210,11 @@ describe("Replacement Service - Unit Tests", () => {
       };
 
       (Reemplazo.findByIdAndUpdate as any).mockResolvedValue(mockUpdated);
-      (Reemplazo.findById as any).mockResolvedValue(mockUpdated);
+      (Reemplazo.findById as any).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue(mockUpdated),
+        }),
+      });
 
       const result = await replacementService.actualizar("replacement123", {
         servicio: new mongoose.Types.ObjectId("507f1f77bcf86cd799439011") as any,
@@ -397,7 +405,9 @@ describe("Replacement Service - Unit Tests", () => {
         { _id: "2", id_saliente: "user123" },
       ];
 
-      (Reemplazo.find as any).mockResolvedValue(mockHistory);
+      (Reemplazo.find as any).mockReturnValue({
+        lean: vi.fn().mockResolvedValue(mockHistory),
+      });
 
       const result =
         await replacementService.obtenerHistorialStaff("user123");
@@ -406,6 +416,36 @@ describe("Replacement Service - Unit Tests", () => {
       expect(Reemplazo.find).toHaveBeenCalledWith({
         $or: [{ id_entrante: "user123" }, { id_saliente: "user123" }],
       });
+    });
+  });
+
+  describe("obtenerInactivosPaginados() - Cache Key por página", () => {
+    it("debería usar claves de caché distintas para pagina=1 y pagina=2", async () => {
+      const redisConfig = await import("../../config/redis.config");
+      const getSpy = vi.spyOn(redisConfig, "get").mockResolvedValue(null);
+      const setSpy = vi.spyOn(redisConfig, "set").mockResolvedValue(undefined as any);
+
+      const mockChain = {
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
+        exec: vi.fn().mockResolvedValue([]),
+      };
+      (Reemplazo.find as any).mockReturnValue(mockChain);
+      (Reemplazo.countDocuments as any).mockResolvedValue(0);
+
+      await replacementService.obtenerInactivosPaginados({}, 1, 10);
+      await replacementService.obtenerInactivosPaginados({}, 2, 10);
+
+      const keys = getSpy.mock.calls.map((c) => c[0]);
+      expect(keys[0]).toContain("p1");
+      expect(keys[1]).toContain("p2");
+      expect(keys[0]).not.toBe(keys[1]);
+
+      getSpy.mockRestore();
+      setSpy.mockRestore();
     });
   });
 });

@@ -53,7 +53,9 @@ vi.mock('../../middleware/authentication.middleware', () => ({
 // Mock Models
 vi.mock('../../models/period.model', () => ({
   default: {
-    findOne: vi.fn().mockResolvedValue(null),
+    findOne: vi.fn().mockReturnValue({
+      lean: vi.fn().mockResolvedValue(null),
+    }),
   },
 }));
 
@@ -68,18 +70,17 @@ vi.mock('../../models/replacement-offer.model', () => ({
   },
 }));
 
-vi.mock('../../models/replacement.model', () => ({
-  REPLACEMENT_AUDIT_FIELDS: [],
-  AusenciaSalienteMotivo: {
-    LICENCIA_MEDICA: 'LICENCIA_MEDICA',
-    PRE_POST_NATAL: 'PRE_POST_NATAL',
-  },
-  default: {
-    find: vi.fn(),
-    findById: vi.fn(),
-    create: vi.fn(),
-  },
-}));
+vi.mock('../../models/replacement.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/replacement.model')>();
+  return {
+    ...actual,
+    default: {
+      find: vi.fn(),
+      findById: vi.fn(),
+      create: vi.fn(),
+    },
+  };
+});
 
 vi.mock('../../models/staff.model', () => ({
   STAFF_AUDIT_FIELDS: ['rut', 'firstName', 'lastName', 'email', 'phone', 'isActive', 'roleId', 'positionId'],
@@ -90,15 +91,19 @@ vi.mock('../../models/staff.model', () => ({
   },
 }));
 
-vi.mock('../../models/service.model', () => ({
-  default: {
-    find: vi.fn(),
-    findById: vi.fn().mockReturnValue({
-      select: vi.fn().mockResolvedValue({ _id: '507f1f77bcf86cd799439022', nombre: 'Urgencias' }),
-    }),
-    findOne: vi.fn(),
-  },
-}));
+vi.mock('../../models/service.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/service.model')>();
+  return {
+    ...actual,
+    default: {
+      find: vi.fn(),
+      findById: vi.fn().mockReturnValue({
+        select: vi.fn().mockResolvedValue({ _id: '507f1f77bcf86cd799439022', nombre: 'Urgencias' }),
+      }),
+      findOne: vi.fn(),
+    },
+  };
+});
 
 vi.mock('../../models/alert.model', () => ({
   default: {
@@ -210,7 +215,9 @@ describe('Replacement Offer Controller - Integration & Cascade Flow', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    (Period.findOne as any).mockResolvedValue(null);
+    (Period.findOne as any).mockReturnValue({
+      lean: vi.fn().mockResolvedValue(null),
+    });
     (Staff.findById as any).mockImplementation(() => chainable(mockHonorarioStaff));
     (Staff.findOne as any).mockImplementation(() => chainable(mockHonorarioStaff));
     vi.spyOn(mongoose, 'startSession').mockResolvedValue({

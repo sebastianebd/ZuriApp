@@ -1,39 +1,37 @@
-import Replacement, { IReplacement } from "../models/replacement.model";
+import Replacement, {
+  IReplacement,
+  REPLACEMENT_STATUS,
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import mongoose from "mongoose";
 import { escapeRegex } from "../utils/regex";
 import { get, set, delPattern } from "../config/redis.config";
 import socketService from "../services/socket.service";
+import logger from "../config/logger.config";
+import { dayjs, todayUtcDate } from "../utils/date.util";
 
 // --- Helpers de Estado ---
 // Determinamos el estado inicial basado puramente en fecha vs ahora.
 // Esto mejora la UX al mostrar inmediatamente si un turno es "futuro" o "activo".
 const determineStatus = (fecha_inicio: Date | string): string => {
-  const now = new Date();
-  const fechaActualUTC = new Date(
-    Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()),
-  );
-
-  const inicio = new Date(fecha_inicio);
+  const fechaActualUTC = todayUtcDate();
+  const inicio = dayjs.utc(fecha_inicio).startOf("day").toDate();
 
   if (inicio.getTime() <= fechaActualUTC.getTime()) {
-    return "EN CURSO";
+    return REPLACEMENT_STATUS.EN_CURSO;
   }
 
-  return "PENDIENTE";
+  return REPLACEMENT_STATUS.PENDIENTE;
 };
 
 const determineStatusCorte = (fecha_corte: Date | string): string => {
-  const now = new Date();
-  const fechaActualUTC = new Date(
-    Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()),
-  );
-
-  const fechaCorte = new Date(fecha_corte);
+  const fechaActualUTC = todayUtcDate();
+  const fechaCorte = dayjs.utc(fecha_corte).startOf("day").toDate();
 
   if (fechaCorte.getTime() < fechaActualUTC.getTime()) {
-    return "INTERRUMPIDO";
+    return REPLACEMENT_STATUS.INTERRUMPIDO;
   }
-  return "EN CURSO";
+  return REPLACEMENT_STATUS.EN_CURSO;
 };
 
 async function registrar(data: Partial<IReplacement>) {
@@ -78,7 +76,7 @@ async function registrar(data: Partial<IReplacement>) {
       const alertService = (await import("./alert.service")).default;
       alertService
         .evaluateForStaff(staffId, saved.servicio.toString(), saved.fecha_inicio)
-        .catch((err) => console.error("Error evaluating alerts:", err));
+        .catch((err) => logger.error("Error evaluating alerts:", err));
     }
   }
   if (saved.id_entrante) {
@@ -89,10 +87,11 @@ async function registrar(data: Partial<IReplacement>) {
 
 async function obtenerActivos() {
   return await Replacement.find({
-    status: { $in: ["EN CURSO", "PENDIENTE"] },
+    status: { $in: [REPLACEMENT_STATUS.EN_CURSO, REPLACEMENT_STATUS.PENDIENTE] },
   })
     .populate("creado_por", "firstName lastName")
-    .populate("id_entrante", "positionId");
+    .populate("id_entrante", "positionId")
+    .lean();
 }
 
 async function obtenerActivosPaginado(options: {
@@ -166,7 +165,7 @@ async function obtenerActivosPaginado(options: {
   // Utilizamos Regex con escape seguro para búsqueda parcial case-insensitive en múltiples campos.
   // Nota: Para alto volumen, considerar índice de texto en MongoDB (Atlas Search).
   if (search && search.trim().length > 0) {
-    const safeTerm = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const safeTerm = escapeRegex(search.trim());
     const regex = new RegExp(safeTerm, "i");
 
     query.$or = [
@@ -224,7 +223,7 @@ async function obtenerReemplazosGrilla(options: {
 }) {
   const { servicio, fechaInicio, fechaFin } = options;
   const query: any = {
-    status: { $nin: ["ANULADO", "CANCELADO"] },
+    status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
   };
 
   if (servicio && servicio.trim().length > 0) {
@@ -312,7 +311,7 @@ async function obtenerInactivosPaginados(
   }
 
   const sortedQuery = { ...filtros };
-  const cacheKey = `replacements:history:paginated:${JSON.stringify(sortedQuery)}`;
+  const cacheKey = `replacements:history:paginated:p${pagina}:l${limite}:${JSON.stringify(sortedQuery)}`;
   const cachedData = await get(cacheKey);
   if (cachedData) return cachedData;
 
@@ -370,14 +369,23 @@ async function actualizar(id: string, data: Partial<IReplacement>) {
       });
   }
 
+  const previous = await Replacement.findById(id).select("servicio").lean();
+  const previousService = previous?.servicio?.toString();
+
   const updatedReplacement = await Replacement.findByIdAndUpdate(id, data, {
     new: true,
   });
   await delPattern("replacements:*");
 
-  if (updatedReplacement && updatedReplacement.servicio) {
+  const newService = updatedReplacement?.servicio?.toString();
+  if (previousService || newService) {
     const dashboardService = (await import("./dashboard.service")).default;
-    await dashboardService.invalidateDashboardCache(updatedReplacement.servicio.toString());
+    if (previousService && previousService !== newService) {
+      await dashboardService.invalidateDashboardCache(previousService);
+    }
+    if (newService) {
+      await dashboardService.invalidateDashboardCache(newService);
+    }
   }
 
   if (updatedReplacement && updatedReplacement.id_entrante) {
@@ -429,7 +437,7 @@ async function obtenerHistorialStaff(id: string) {
 
   const data = await Replacement.find({
     $or: [{ id_entrante: id }, { id_saliente: id }],
-  });
+  }).lean();
   await set(cacheKey, data, 300);
   return data;
 }
@@ -446,9 +454,7 @@ export function getCleanBodyForDiff(body: any) {
 }
 
 const getNextDay = (dateString: string | Date) => {
-  const date = new Date(dateString);
-  date.setDate(date.getDate() + 1);
-  return date.toISOString().slice(0, 10);
+  return dayjs.utc(dateString).add(1, "day").format("YYYY-MM-DD");
 };
 
 interface SustitucionPayload {

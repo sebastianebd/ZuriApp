@@ -130,4 +130,84 @@ describe("ShiftExceptionService - createException populated fields (TDD RED)", (
     expect(populatedAssignment.staffId).toBeDefined();
     expect(populatedAssignment.staffId.positionId).toBeDefined();
   });
+
+  it("deleteException debe poblar assignment_id.staffId y auditar el nombre del funcionario (no Desconocido)", async () => {
+    const { vi } = await import("vitest");
+    const auditService = (await import("../../services/audit.service")).default;
+    const logSpy = vi.spyOn(auditService, "logAction").mockResolvedValue(undefined as any);
+
+    const role = await Role.create({
+      name: "Técnico",
+      code: "TEC",
+      hasSystemAccess: true,
+      permissions: ["*"],
+    });
+    const position = await Position.create({
+      name: "Técnico en Enfermería",
+      position_code: "TENS-01",
+      estamento: "TECNICO",
+    });
+    const service = await Service.create({
+      nombre: "Farmacia",
+      sigla: "FARM",
+      codigo: "FARM-01",
+    });
+    const turnType = await TurnType.create({
+      nombre: "Cuarto Turno",
+      secuencia: [{ dia: 1, turno_entrada: "08:00", turno_salida: "20:00", es_libre: false, sigla: "L" }],
+    });
+    const staff = await Staff.create({
+      firstName: "Omar",
+      lastName: "Barria",
+      rut: "12.345.678-9",
+      email: "omar.barria@hospital.cl",
+      roleId: role._id,
+      positionId: position._id,
+      contractType: "CONTRATA",
+      birthDate: new Date("1990-01-01"),
+      address: "Calle 123",
+      phone: "+56911112222",
+      city: "Punta Arenas",
+      department: "Farmacia",
+      service: service._id,
+      hireDate: new Date("2020-01-01"),
+    });
+    const assignment = await TurnAssignmentModel.create({
+      staffId: staff._id,
+      service: service._id,
+      turn_type: turnType._id,
+      start_date: new Date("2026-09-01T00:00:00.000Z"),
+      end_date: new Date("2026-09-30T00:00:00.000Z"),
+      snapshot_secuencia: turnType.secuencia,
+    });
+
+    const created = await shiftExceptionService.createException(
+      {
+        assignment_id: assignment._id.toString(),
+        date: "2026-09-10T00:00:00.000Z",
+        original_type: "L",
+        override_type: "N",
+        created_by: staff._id.toString(),
+      },
+      { id: staff._id.toString(), name: "Admin" },
+    );
+
+    logSpy.mockClear();
+
+    await shiftExceptionService.deleteException(created._id.toString(), {
+      id: staff._id.toString(),
+      name: "Admin",
+    });
+
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      expect.anything(),
+      expect.stringContaining("Omar Barria"),
+      expect.anything(),
+      expect.any(String),
+    );
+
+    logSpy.mockRestore();
+  });
 });

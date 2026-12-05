@@ -3,17 +3,23 @@ import Period from "../models/period.model";
 import ReportSnapshot from "../models/report-snapshot.model";
 import auditService from "../services/audit.service";
 import { AppError } from "../errors/app-error";
+import { AUDIT_ACTIONS, AUDIT_MODULES } from "../constants/audit.constants";
 
 /**
  * Servicio para gestionar los Períodos de reporte (cierre de mes y excepciones).
  */
 
 async function getPeriod(month: number, year: number) {
-  const period = await Period.findOne({ month, year });
+  const period = await Period.findOne({ month, year }).lean();
   return period ?? { month, year, status: "OPEN", unlockedUsers: [] };
 }
 
-async function closePeriod(month: number, year: number, currentUser: any) {
+async function closePeriod(
+  month: number,
+  year: number,
+  currentUser: unknown,
+  staffId?: string,
+) {
   if (!month || !year) {
     throw new AppError(400, "Se requieren month y year");
   }
@@ -24,84 +30,101 @@ async function closePeriod(month: number, year: number, currentUser: any) {
       $set: {
         status: "CLOSED",
         closedAt: new Date(),
-        closedBy: currentUser ? new mongoose.Types.ObjectId(currentUser.id) : undefined,
+        closedBy:
+          staffId && mongoose.Types.ObjectId.isValid(staffId)
+            ? new mongoose.Types.ObjectId(staffId)
+            : undefined,
       },
       $setOnInsert: { unlockedUsers: [] },
     },
-    { upsert: true, new: true }
+    { upsert: true, new: true },
   );
 
   if (currentUser) {
     await auditService.logAction(
-      "CIERRE_MES",
-      "Períodos",
-      currentUser,
+      AUDIT_ACTIONS.CIERRE_MES,
+      AUDIT_MODULES.PERIODOS,
+      currentUser as any,
       `Período ${month}/${year} cerrado`,
       { period_id: period._id },
-      period._id.toString()
+      period._id.toString(),
     );
   }
 
   return period;
 }
 
-async function addException(periodId: string, userId: string, currentUser: any) {
-  if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
-    throw new AppError(400, "userId inválido");
+async function addException(
+  periodId: string,
+  staffId: string,
+  currentUser: unknown,
+) {
+  if (!staffId || !mongoose.Types.ObjectId.isValid(staffId)) {
+    throw new AppError(400, "staffId inválido");
   }
 
-  const period = await Period.findByIdAndUpdate(
-    periodId,
-    { $addToSet: { unlockedUsers: new mongoose.Types.ObjectId(userId) } },
-    { new: true }
+  const period = await Period.findOneAndUpdate(
+    { _id: periodId, status: "CLOSED" },
+    { $addToSet: { unlockedUsers: new mongoose.Types.ObjectId(staffId) } },
+    { new: true },
   );
 
-  if (!period) throw new AppError(404, "Período no encontrado");
-  if (period.status !== "CLOSED") {
-    throw new AppError(400, "Solo se pueden agregar excepciones en períodos cerrados");
+  if (!period) {
+    const existing = await Period.findById(periodId).lean();
+    if (!existing) {
+      throw new AppError(404, "Período no encontrado");
+    }
+    throw new AppError(
+      400,
+      "Solo se pueden agregar excepciones en períodos cerrados",
+    );
   }
 
-  // Invalidar snapshot previo del usuario para forzar recálculo
+  // Invalidar snapshot previo del funcionario para forzar recálculo
   await ReportSnapshot.deleteOne({
-    user_id: new mongoose.Types.ObjectId(userId),
+    staffId: new mongoose.Types.ObjectId(staffId),
     period_id: period._id,
   });
 
   if (currentUser) {
     await auditService.logAction(
-      "EXCEPCION_CREADA",
-      "Períodos",
-      currentUser,
-      `Excepción de escritura otorgada al usuario ${userId} en período ${period.month}/${period.year}`,
-      { period_id: period._id, user_id: userId },
-      period._id.toString()
+      AUDIT_ACTIONS.EXCEPCION_CREADA,
+      AUDIT_MODULES.PERIODOS,
+      currentUser as any,
+      `Excepción de escritura otorgada al funcionario ${staffId} en período ${period.month}/${period.year}`,
+      { period_id: period._id, staffId },
+      period._id.toString(),
     );
   }
 
   return period;
 }
 
-async function removeException(periodId: string, userId: string, currentUser: any) {
-  if (!mongoose.Types.ObjectId.isValid(userId)) {
-    throw new AppError(400, "userId inválido");
+async function removeException(
+  periodId: string,
+  staffId: string,
+  currentUser: unknown,
+) {
+  if (!staffId || !mongoose.Types.ObjectId.isValid(staffId)) {
+    throw new AppError(400, "staffId inválido");
   }
 
   const period = await Period.findByIdAndUpdate(
     periodId,
-    { $pull: { unlockedUsers: new mongoose.Types.ObjectId(userId) } },
-    { new: true }
+    { $pull: { unlockedUsers: new mongoose.Types.ObjectId(staffId) } },
+    { new: true },
   );
 
   if (!period) throw new AppError(404, "Período no encontrado");
 
   if (currentUser) {
     await auditService.logAction(
-      "EXCEPCION_REVOCADA",
-      "Períodos",
-      currentUser,
-      `Excepción revocada para usuario ${userId} en período ${period.month}/${period.year}`,
-      { period_id: period._id, user_id: userId },
-      period._id.toString()
+      AUDIT_ACTIONS.EXCEPCION_REVOCADA,
+      AUDIT_MODULES.PERIODOS,
+      currentUser as any,
+      `Excepción revocada para funcionario ${staffId} en período ${period.month}/${period.year}`,
+      { period_id: period._id, staffId },
+      period._id.toString(),
     );
   }
 

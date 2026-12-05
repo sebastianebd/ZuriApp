@@ -125,5 +125,21 @@ describe("Replacement Schema - Causal de Ausencia (TDD RED)", () => {
       const result = updateReplacementSchema.safeParse(payload);
       expect(result.success).toBe(true);
     });
+
+    it("debería aceptar los estados reales del dominio y rechazar 'APROBADO'", () => {
+      for (const status of ["CONFIRMADO", "EN CURSO", "INTERRUMPIDO", "CANCELADO"]) {
+        const res = updateReplacementSchema.safeParse({
+          params: { id: "507f1f77bcf86cd799439011" },
+          body: { status },
+        });
+        expect(res.success).toBe(true);
+      }
+
+      const invalid = updateReplacementSchema.safeParse({
+        params: { id: "507f1f77bcf86cd799439011" },
+        body: { status: "APROBADO" },
+      });
+      expect(invalid.success).toBe(false);
+    });
   });
 });

@@ -50,6 +50,7 @@ vi.mock("../../config/redis.config", () => ({
 // Mock de la validación de período cerrado para evitar consultas a BD
 vi.mock("../../middleware/period-lock.middleware", () => ({
   checkPeriodLock: vi.fn().mockResolvedValue(true),
+  checkPeriodLockRange: vi.fn().mockResolvedValue(true),
 }));
 
 describe("Replacement Controller - Integration", () => {
@@ -347,6 +348,108 @@ describe("Replacement Controller - Integration", () => {
 
       expect(response.status).toBe(200);
       expect(response.body).toEqual(mockResult);
+    });
+  });
+
+  describe("Remediación G-05 (TDD RED)", () => {
+    it("GET /api/reemplazos?servicio[$ne]=x debe responder 400", async () => {
+      const response = await request(app).get("/api/reemplazos?servicio[$ne]=x");
+      expect(response.status).toBe(400);
+    });
+
+    it("GET /api/reemplazos?limit=500 debe responder 400", async () => {
+      const response = await request(app).get("/api/reemplazos?limit=500");
+      expect(response.status).toBe(400);
+    });
+
+    it("POST /api/reemplazos responde 201 sin esperar notifyReplacement y no falla si rechaza", async () => {
+      const genericNotificationService = (await import("../../services/notification.service")).default;
+      (genericNotificationService.notifyReplacement as any).mockRejectedValueOnce(
+        new Error("WhatsApp down")
+      );
+      (replacementService.registrar as any).mockResolvedValue({
+        _id: "rep_async_1",
+        id_negocio: "RPL-99",
+      });
+      (auditService.logAction as any).mockResolvedValue(undefined);
+
+      const response = await request(app).post("/api/reemplazos").send({
+        id_entrante: "507f1f77bcf86cd799439012",
+        rut_entrante: "87654321-0",
+        nombre_entrante: "PEDRO",
+        apellido_entrante: "GOMEZ",
+        id_saliente: "507f1f77bcf86cd799439011",
+        rut_saliente: "12345678-9",
+        nombre_saliente: "JUAN",
+        apellido_saliente: "PEREZ",
+        motivo: "LICENCIA_MEDICA",
+        tipo_turno: "DIURNO",
+        servicio: "MEDICINA",
+        fecha_inicio: "2024-01-01",
+        fecha_termino: "2024-01-15",
+        creado_por: "507f1f77bcf86cd799439013",
+      });
+
+      expect(response.status).toBe(201);
+    });
+
+    it("PUT /api/reemplazos/:id, /finalizar/:id, /anular/:id y POST /sustituir responden 403 si período está CLOSED", async () => {
+      const periodLock = await import("../../middleware/period-lock.middleware");
+      (periodLock.checkPeriodLockRange as any).mockImplementation(
+        async (_req: any, res: any) => {
+          res.status(403).json({ message: "Período cerrado", code: "PERIOD_LOCKED" });
+          return false;
+        }
+      );
+
+      (replacementService.obtenerPorId as any).mockResolvedValue({
+        _id: "507f1f77bcf86cd799439011",
+        id_entrante: "507f1f77bcf86cd799439012",
+        fecha_inicio: "2024-01-01T00:00:00.000Z",
+        fecha_termino: "2024-01-15T00:00:00.000Z",
+      });
+
+      const r1 = await request(app)
+        .put("/api/reemplazos/507f1f77bcf86cd799439011")
+        .send({ observaciones: "test" });
+      expect(r1.status).toBe(403);
+
+      const r2 = await request(app)
+        .put("/api/reemplazos/finalizar/507f1f77bcf86cd799439011")
+        .send({});
+      expect(r2.status).toBe(403);
+
+      const r3 = await request(app)
+        .put("/api/reemplazos/anular/507f1f77bcf86cd799439011")
+        .send({});
+      expect(r3.status).toBe(403);
+
+      const r4 = await request(app)
+        .post("/api/reemplazos/sustituir")
+        .send({
+          id_registro_a: "507f1f77bcf86cd799439011",
+          fecha_corte_a: "2024-01-10",
+          nuevo_entrante: {
+            id_entrante: "507f1f77bcf86cd799439099",
+            rut_entrante: "11223344-5",
+            nombre_entrante: "Ana",
+            apellido_entrante: "Soto",
+          },
+          datos_base_evento: {
+            id_evento_principal: "RPL-1",
+            id_saliente: "507f1f77bcf86cd799439010",
+            rut_saliente: "99887766-5",
+            nombre_saliente: "Luis",
+            apellido_saliente: "Diaz",
+            tipo_turno: "DIURNO",
+            servicio: "MEDICINA",
+            fecha_termino_original: "2024-01-20",
+          },
+        });
+      expect(r4.status).toBe(403);
+
+      // Restaurar comportamiento por defecto para otros tests
+      (periodLock.checkPeriodLockRange as any).mockResolvedValue(true);
     });
   });
 });

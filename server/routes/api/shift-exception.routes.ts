@@ -6,7 +6,10 @@ import {
   deleteException,
 } from "../../controllers/shift-exception.controller";
 import { validateSchema } from "../../middleware/validate.middleware";
-import { createShiftExceptionSchema } from "../../schemas/shift-exception.schema";
+import {
+  createShiftExceptionSchema,
+  getShiftExceptionsQuerySchema,
+} from "../../schemas/shift-exception.schema";
 import { validateObjectId } from "../../middleware/validate-object-id.middleware";
 
 import authMiddleware, {
@@ -20,7 +23,12 @@ const router = Router();
 router.use(authMiddleware);
 
 // [QUALITY] Permiso aplicado por ruta individual (evita anti-patrón router.use global)
-router.get("/", requirePermission("shifts.manage"), getExceptions);
+router.get(
+  "/",
+  requirePermission("shifts.manage"),
+  validateSchema(getShiftExceptionsQuerySchema),
+  getExceptions,
+);
 router.get("/:id", requirePermission("shifts.manage"), validateObjectId(), getExceptionById);
 
 // Validación estricta del payload para evitar inconsistencias en la grilla.
