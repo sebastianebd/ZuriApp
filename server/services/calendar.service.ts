@@ -1,4 +1,7 @@
 import replacementService from "../services/replacement.service";
+import env from "../config/env.config";
+import logger from "../config/logger.config";
+import { escapeHtml } from "../utils/html.util";
 
 /**
  * Servicio para gestionar las integraciones de calendario (ICS, Webcal).
@@ -8,8 +11,20 @@ const formatDateICS = (date: Date): string => {
   return date.toISOString().replace(/[-:]/g, "").split(".")[0] + "Z";
 };
 
-async function generateIcs(id: string) {
-  const replacement: any = await replacementService.obtenerPorId(id);
+function resolveTrustedApiHost(): string {
+  const configuredUrl = env.API_URL;
+  try {
+    return new URL(configuredUrl).host;
+  } catch (error: unknown) {
+    logger.warn(
+      `[CalendarService] URL de API inválida en env.API_URL ('${configuredUrl}'): ${error}. Usando fallback local seguro.`,
+    );
+    return `localhost:${env.PORT}`;
+  }
+}
+
+async function generateIcs(id: string): Promise<string | null> {
+  const replacement = await replacementService.obtenerPorId(id);
 
   if (!replacement) return null;
 
@@ -18,8 +33,9 @@ async function generateIcs(id: string) {
   const now = new Date();
 
   const summary = `Reemplazo: ${replacement.servicio} (${replacement.tipo_turno})`;
-  const description = `Reemplazas a: ${replacement.nombre_saliente} ${replacement.apellido_saliente}\\nTurno: ${replacement.tipo_turno}\\nServicio: ${replacement.servicio}`;
-  const location = replacement.servicio;
+  // Privacidad PWA: jamás exponer nombre/apellido/rut del saliente ni motivo
+  const description = `Turno: ${replacement.tipo_turno}\\nServicio: ${replacement.servicio}`;
+  const location = String(replacement.servicio ?? "");
 
   const icsContent = [
     "BEGIN:VCALENDAR",
@@ -44,27 +60,20 @@ async function generateIcs(id: string) {
   return icsContent;
 }
 
-async function generateEventHtml(id: string, requestHost: string | undefined) {
-  const replacement: any = await replacementService.obtenerPorId(id);
+async function generateEventHtml(
+  id: string,
+  _requestHost?: string,
+): Promise<string | null> {
+  const replacement = await replacementService.obtenerPorId(id);
 
   if (!replacement) return null;
 
   const start = new Date(replacement.fecha_inicio);
   const end = new Date(replacement.fecha_termino);
 
-  let host = requestHost;
-  const envUrl = process.env.API_URL || process.env.BACKEND_URL;
-
-  if (envUrl) {
-    try {
-      const url = new URL(envUrl);
-      host = url.host;
-    } catch (e) {
-      // Ignorar URL inválida en env, usar fallback
-    }
-  }
-
-  const webcalUrl = `webcal://${host}/api/calendar/ics/${id}?t=${Date.now()}`;
+  // Derivar host únicamente desde configuración confiable (env.API_URL); nunca del header Host del cliente
+  const host = resolveTrustedApiHost();
+  const webcalUrl = `webcal://${host}/api/calendar/ics/${encodeURIComponent(id)}?t=${Date.now()}`;
 
   const startDisplay = start.toLocaleString("es-CL", {
     timeZone: "America/Santiago",
@@ -72,6 +81,12 @@ async function generateEventHtml(id: string, requestHost: string | undefined) {
   const endDisplay = end.toLocaleString("es-CL", {
     timeZone: "America/Santiago",
   });
+
+  const safeService = escapeHtml(replacement.servicio);
+  const safeTurnType = escapeHtml(replacement.tipo_turno);
+  const safeStartDisplay = escapeHtml(startDisplay);
+  const safeEndDisplay = escapeHtml(endDisplay);
+  const safeWebcalUrl = escapeHtml(webcalUrl);
 
   const html = `
     <!DOCTYPE html>
@@ -97,16 +112,15 @@ async function generateEventHtml(id: string, requestHost: string | undefined) {
     <body>
       <div class="card">
         <h1>Nuevo Reemplazo Asignado</h1>
-        <span class="badge">${replacement.servicio}</span>
+        <span class="badge">${safeService}</span>
         
         <div class="details">
-          <p><strong>Reemplazas a:</strong> ${replacement.nombre_saliente} ${replacement.apellido_saliente}</p>
-          <p><strong>Turno:</strong> ${replacement.tipo_turno}</p>
-          <p><strong>Inicio:</strong> ${startDisplay}</p>
-          <p><strong>Término:</strong> ${endDisplay}</p>
+          <p><strong>Turno:</strong> ${safeTurnType}</p>
+          <p><strong>Inicio:</strong> ${safeStartDisplay}</p>
+          <p><strong>Término:</strong> ${safeEndDisplay}</p>
         </div>
 
-        <a href="${webcalUrl}" class="btn btn-primary">📅 Agregar a mi Calendario</a>
+        <a href="${safeWebcalUrl}" class="btn btn-primary">📅 Agregar a mi Calendario</a>
         
         <div class="footer">
           Al tocar el botón, tu celular debería abrir la app de Calendario y pedirte confirmación para guardar el evento.
