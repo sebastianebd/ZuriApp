@@ -1,6 +1,9 @@
-import Replacement from "../models/replacement.model";
+import Replacement, {
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import AuditLog from "../models/audit.model";
 import mongoose from "mongoose";
+import { nowInChile } from "../utils/date.util";
 
 // Servicio de Perfil (Staff/Account):
 // Agrega estadísticas y actividades recientes para el dashboard personal del funcionario.
@@ -11,24 +14,18 @@ import mongoose from "mongoose";
  * @param staffId - ID del documento Staff (no Account) del funcionario.
  */
 async function getStaffReplacementStats(staffId: string) {
-  const now = new Date();
-  // Cálculo de Rango Mensual: Inicio y Fin del mes actual
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const endOfMonth = new Date(
-    now.getFullYear(),
-    now.getMonth() + 1,
-    0,
-    23,
-    59,
-    59,
-  );
+  const chileNow = nowInChile();
+  const startOfMonth = chileNow.startOf("month").toDate();
+  const endOfMonth = chileNow.endOf("month").toDate();
 
-  // Ejecución Paralela:
-  // Lanzamos ambas queries de conteo simultáneamente para reducir latencia de respuesta.
   const [total, monthly] = await Promise.all([
-    Replacement.countDocuments({ creado_por: staffId }),
     Replacement.countDocuments({
       creado_por: staffId,
+      status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
+    }),
+    Replacement.countDocuments({
+      creado_por: staffId,
+      status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
       created_at: { $gte: startOfMonth, $lte: endOfMonth },
     }),
   ]);
@@ -40,12 +37,12 @@ async function getStaffReplacementStats(staffId: string) {
 }
 
 async function getStaffServiceStats(staffId: string) {
-  // Aggregation Pipeline:
-  // Agrupamos reemplazos creados por el usuario según 'servicio' y contamos ocurrencias.
-  // Esto permite al usuario ver dónde está asignando más recursos.
   const stats = await Replacement.aggregate([
     {
-      $match: { creado_por: new mongoose.Types.ObjectId(staffId) },
+      $match: {
+        creado_por: new mongoose.Types.ObjectId(staffId),
+        status: { $nin: [...EXCLUDED_REPLACEMENT_STATUSES] },
+      },
     },
     {
       $group: {
@@ -65,8 +62,6 @@ async function getStaffServiceStats(staffId: string) {
 }
 
 async function getAccountRecentActivity(accountId: string, limit: number = 5) {
-  // Auditoría Personal:
-  // Permite al usuario ver sus propias acciones recientes en el sistema.
   return await AuditLog.find({ accountId })
     .sort({ created_at: -1 })
     .limit(limit)

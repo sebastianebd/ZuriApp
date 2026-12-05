@@ -25,9 +25,12 @@ import {
 import basicAuth from "express-basic-auth";
 import * as Sentry from "@sentry/node";
 
-import "./jobs/replacement.cron";
-import "./jobs/report-closure.cron";
-import "./jobs/alerts.cron";
+// Crons y Workers: solo se registran fuera de env.isTest
+if (!env.isTest) {
+  require("./jobs/replacement.cron");
+  require("./jobs/report-closure.cron");
+  require("./jobs/alerts.cron");
+}
 
 // IMPORT HOISTING
 import authRoutes from "./routes/api/auth.routes";
@@ -53,10 +56,13 @@ import dashboardRoutes from "./routes/api/dashboard.routes";
 import alertRoutes from "./routes/api/alert.routes";
 import portalRoutes from "./routes/api/portal.routes";
 
-// Inicializar Worker de cierre mensual (escucha la cola BullMQ)
-setupReportClosureWorker();
-// Inicializar Worker de expiración de ofertas de reemplazo
-setupReplacementOfferWorker();
+// Inicializar Workers solo fuera de env.isTest
+if (!env.isTest) {
+  // Worker de cierre mensual (escucha la cola BullMQ)
+  setupReportClosureWorker();
+  // Worker de expiración de ofertas de reemplazo
+  setupReplacementOfferWorker();
+}
 
 // Token personalizado de Morgan para incluir el nombre del Usuario autenticado en los logs.
 // Esto mejora la trazabilidad vinculando las solicitudes directamente a usuarios específicos.
