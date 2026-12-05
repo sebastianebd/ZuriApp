@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import ReplacementCoverageModal from './ReplacementCoverageModal.vue'
+import { useReplacementStore } from '@/stores/replacement.store'
+import * as ReplacementService from '@/services/replacement.service'
 
 // Mock auth store
 const mockAuthStore = {
@@ -66,8 +69,15 @@ vi.mock('@/services/replacement.service', () => ({
 }))
 
 describe('ReplacementCoverageModal', () => {
+  let pinia: Pinia
+
   beforeEach(() => {
+    pinia = createPinia()
+    setActivePinia(pinia)
     vi.clearAllMocks()
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValue({
+      reemplazos: mockReplacements
+    })
   })
 
   it('no debería mostrar el modal cuando visible es false', () => {
@@ -165,5 +175,65 @@ describe('ReplacementCoverageModal', () => {
     await nextBtn.trigger('click')
 
     expect(wrapper.text()).toContain('Octubre 2026')
+  })
+
+  it('debería cargar reemplazos vía store en lotes (limit <= 100) acumulando múltiples páginas al abrir', async () => {
+    const page1 = [mockReplacements[0]]
+    const page2 = [
+      {
+        ...mockReplacements[1],
+        _id: 'rep-page-2',
+        nombre_saliente: 'Lucia',
+        apellido_saliente: 'Mendez',
+        rut_saliente: '44.444.444-4'
+      }
+    ]
+
+    vi.mocked(ReplacementService.mostrarReemplazos)
+      .mockResolvedValueOnce({
+        reemplazos: page1,
+        pagination: { currentPage: 1, totalPages: 2, totalItems: 2, itemsPerPage: 100 }
+      })
+      .mockResolvedValueOnce({
+        reemplazos: page2,
+        pagination: { currentPage: 2, totalPages: 2, totalItems: 2, itemsPerPage: 100 }
+      })
+
+    const replacementStore = useReplacementStore(pinia)
+    const batchSpy = vi.spyOn(replacementStore, 'fetchAllActiveReplacementsBatched')
+
+    const wrapper = mount(ReplacementCoverageModal, {
+      global: {
+        plugins: [pinia]
+      },
+      props: {
+        visible: true,
+        initialYear: 2026,
+        initialMonth: 9
+      }
+    })
+
+    await new Promise((r) => setTimeout(r, 50))
+    await wrapper.vm.$nextTick()
+
+    expect(batchSpy).toHaveBeenCalledWith({ status: 'active' })
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenCalledTimes(2)
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      { page: 1, limit: 100, status: 'active' }
+    )
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      { page: 2, limit: 100, status: 'active' }
+    )
+    for (const call of vi.mocked(ReplacementService.mostrarReemplazos).mock.calls) {
+      expect(call[1]?.limit).not.toBe(1000)
+      expect(call[1]?.limit).toBeLessThanOrEqual(100)
+    }
+
+    expect(wrapper.text()).toContain('2 activos')
+    expect(wrapper.text()).toContain('Lucia Mendez')
   })
 })

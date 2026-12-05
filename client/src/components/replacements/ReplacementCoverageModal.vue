@@ -105,6 +105,21 @@
             <p class="text-secondary small mb-0">Cargando cronograma de coberturas...</p>
           </div>
 
+          <!-- Error State -->
+          <div v-else-if="loadError" class="alert alert-danger d-flex align-items-center justify-content-between my-3" role="alert">
+            <span>
+              <i class="bi bi-exclamation-triangle-fill me-2"></i>
+              {{ loadError }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-danger rounded-pill px-3 fw-semibold"
+              @click="loadAllReplacements"
+            >
+              Reintentar
+            </button>
+          </div>
+
           <!-- Empty State -->
           <div v-else-if="coverageRows.length === 0" class="empty-state text-center py-5">
             <div class="empty-icon-capsule mb-3 mx-auto">
@@ -284,10 +299,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted, computed } from 'vue'
-import { useAuthStore } from '@/stores/auth.store'
+import { ref, watch, computed } from 'vue'
+import { useReplacementStore } from '@/stores/replacement.store'
 import { useServiceStore } from '@/stores/service.store'
-import * as ReplacementService from '@/services/replacement.service'
 import { useReplacementCoverage, type CoverageItem } from '@/composables/active-replacements/useReplacementCoverage'
 import { formatDateDDMMYYYY } from '@/utils/date-utils'
 import { formatTitleCase } from '@/utils/text-formatters'
@@ -307,17 +321,16 @@ const emit = defineEmits<{
   (e: 'cerrar'): void
 }>()
 
-const authStore = useAuthStore()
+const replacementStore = useReplacementStore()
 const serviceStore = useServiceStore()
 
 const replacements = ref<any[]>([])
 const cargando = ref(false)
+const loadError = ref<string | null>(null)
 const selectedItem = ref<CoverageItem | null>(null)
 
 // Composable de cobertura
 const {
-  selectedYear,
-  selectedMonth,
   selectedServiceId,
   monthName,
   daysInMonth,
@@ -326,8 +339,6 @@ const {
   prevMonth,
   goToCurrentMonth,
   monthlyReplacements,
-  conflictsCount,
-  hasConflicts,
   coverageRows
 } = useReplacementCoverage({
   replacements,
@@ -358,17 +369,14 @@ function getServiceName(id: any): string {
 // Cargar reemplazos completos para el visor
 const loadAllReplacements = async () => {
   cargando.value = true
+  loadError.value = null
   try {
-    const apiPrivate = authStore.usePrivateApi()
-    const response = await ReplacementService.mostrarReemplazos(apiPrivate, {
-      limit: 1000,
+    replacements.value = await replacementStore.fetchAllActiveReplacementsBatched({
       status: 'active'
     })
-    replacements.value =
-      response?.reemplazos ||
-      (Array.isArray(response) ? response : response?.data?.reemplazos || [])
-  } catch (err) {
-    console.error('Error al cargar reemplazos para el cronograma:', err)
+  } catch {
+    loadError.value = 'No se pudieron cargar los reemplazos para el cronograma.'
+    replacements.value = []
   } finally {
     cargando.value = false
   }

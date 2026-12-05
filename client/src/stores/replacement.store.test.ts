@@ -129,4 +129,112 @@ describe('Replacement Store - Filtro de Estados Anulados/Inactivos (TDD RED)', (
     expect(conflicts[0]._id).toBe('rep-2')
     expect(conflicts.find((c) => c._id === 'rep-1')).toBeUndefined()
   })
+
+  it('checkConflicts nunca solicita limit > 100 e itera múltiples páginas excluyendo anulados', async () => {
+    const store = useReplacementStore()
+
+    vi.mocked(ReplacementService.mostrarReemplazos)
+      .mockResolvedValueOnce({
+        reemplazos: [
+          {
+            _id: 'rep-p1-active',
+            id_saliente: staffId,
+            rut_saliente: '11.111.111-1',
+            fecha_inicio: '2026-09-01T00:00:00.000Z',
+            fecha_termino: '2026-09-05T00:00:00.000Z',
+            status: 'EN CURSO',
+          },
+          {
+            _id: 'rep-p1-cancelled',
+            id_saliente: staffId,
+            rut_saliente: '11.111.111-1',
+            fecha_inicio: '2026-09-06',
+            fecha_termino: '2026-09-07',
+            status: 'CANCELADO',
+          },
+        ],
+        pagination: {
+          currentPage: 1,
+          totalPages: 2,
+          totalItems: 4,
+          itemsPerPage: 100,
+        },
+      } as any)
+      .mockResolvedValueOnce({
+        reemplazos: [
+          {
+            _id: 'rep-p2-active',
+            id_entrante: staffId,
+            rut_entrante: '11.111.111-1',
+            fecha_inicio: '2026-09-10T00:00:00.000Z',
+            fecha_termino: '2026-09-12T00:00:00.000Z',
+            status: 'CONFIRMADO',
+          },
+          {
+            _id: 'rep-p2-rejected',
+            id_entrante: staffId,
+            rut_entrante: '11.111.111-1',
+            fecha_inicio: '2026-09-15',
+            fecha_termino: '2026-09-16',
+            status: 'RECHAZADO',
+          },
+        ],
+        pagination: {
+          currentPage: 2,
+          totalPages: 2,
+          totalItems: 4,
+          itemsPerPage: 100,
+        },
+      } as any)
+
+    const conflicts = await store.checkConflicts({ search: '11.111.111-1' })
+
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenCalledTimes(2)
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      expect.objectContaining({ page: 1, limit: 100 })
+    )
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({ page: 2, limit: 100 })
+    )
+    for (const call of vi.mocked(ReplacementService.mostrarReemplazos).mock.calls) {
+      expect(call[1]?.limit).toBeLessThanOrEqual(100)
+    }
+
+    expect(conflicts.map((c) => c._id)).toEqual(['rep-p1-active', 'rep-p2-active'])
+    expect(conflicts[0].fecha_inicio).toBe('2026-09-01')
+    expect(conflicts[1].fecha_termino).toBe('2026-09-12')
+  })
+
+  it('fetchAllActiveReplacementsBatched respeta el tope defensivo maxPages y pasa status', async () => {
+    const store = useReplacementStore()
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockImplementation(async (_api, params) => ({
+      reemplazos: [{ _id: `rep-page-${params?.page}` }],
+      pagination: {
+        currentPage: params?.page ?? 1,
+        totalPages: 50,
+        totalItems: 5000,
+        itemsPerPage: 100,
+      },
+    }))
+
+    const result = await store.fetchAllActiveReplacementsBatched({ status: 'active', maxPages: 3 })
+
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenCalledTimes(3)
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      { page: 1, limit: 100, status: 'active' }
+    )
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenNthCalledWith(
+      3,
+      expect.anything(),
+      { page: 3, limit: 100, status: 'active' }
+    )
+    expect(result.map((r) => r._id)).toEqual(['rep-page-1', 'rep-page-2', 'rep-page-3'])
+  })
 })
