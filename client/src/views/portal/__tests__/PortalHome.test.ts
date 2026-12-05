@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { setActivePinia, createPinia } from 'pinia'
 import PortalHome from '../PortalHome.vue'
 import { usePortalStore } from '@/stores/portal.store'
@@ -163,5 +163,61 @@ describe('PortalHome.vue - Dashboard Informativo y Toma de Conocimiento de Rol (
     await downloadBtn.trigger('click')
 
     expect(downloadSpy).toHaveBeenCalled()
+  })
+
+  it('muestra estado Loading mientras carga fetchHome y luego muestra el contenido', async () => {
+    const portalStore = usePortalStore()
+    let resolveHome!: (data: PortalHomeData) => void
+    const pendingPromise = new Promise<PortalHomeData>((resolve) => {
+      resolveHome = resolve
+    })
+    vi.spyOn(portalStore, 'fetchHome').mockImplementation(async () => {
+      portalStore.isLoading = true
+      try {
+        const res = await pendingPromise
+        portalStore.homeData = res
+        return res
+      } finally {
+        portalStore.isLoading = false
+      }
+    })
+
+    const wrapper = mount(PortalHome)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="portal-home-loading"]').exists()).toBe(true)
+
+    resolveHome(mockHomeData)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="portal-home-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="next-shift-card"]').exists()).toBe(true)
+  })
+
+  it('muestra estado Error visible con botón de reintento cuando fetchHome rechaza y recupera al reintentar', async () => {
+    const portalStore = usePortalStore()
+    const fetchHomeSpy = vi
+      .spyOn(portalStore, 'fetchHome')
+      .mockRejectedValueOnce(new Error('Falla de red'))
+      .mockImplementationOnce(async () => {
+        portalStore.homeData = mockHomeData
+        return mockHomeData
+      })
+
+    const wrapper = mount(PortalHome)
+    await flushPromises()
+
+    const errorBox = wrapper.find('[data-test="portal-home-error"]')
+    expect(errorBox.exists()).toBe(true)
+
+    const retryBtn = wrapper.find('[data-test="portal-home-retry-btn"]')
+    expect(retryBtn.exists()).toBe(true)
+
+    await retryBtn.trigger('click')
+    await flushPromises()
+
+    expect(fetchHomeSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="portal-home-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="next-shift-card"]').exists()).toBe(true)
   })
 })

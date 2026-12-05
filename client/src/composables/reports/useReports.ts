@@ -31,10 +31,12 @@ export function useReports() {
   const startY = 2023
   const years = Array.from({ length: currentY - startY + 1 }, (_, i) => startY + i)
 
+  const STAFF_SEARCH_LIMIT = 50
+
   // Debounced Search with Lodash (300ms)
   const performSearch = debounce(async (search: string, loading: (l: boolean) => void) => {
     try {
-      const results = await staffStore.searchStaff({ search, limit: 1000 })
+      const results = await staffStore.searchStaff({ search, limit: STAFF_SEARCH_LIMIT })
       userOptions.value = results
     } catch (e) {
       console.error(e)
@@ -49,11 +51,16 @@ export function useReports() {
     performSearch(search, loading)
   }
 
-  // Fetch users for the dropdown (Load default top 20)
+  // Fetch initial users for the dropdown without blocking siglas/services on error
   onMounted(async () => {
     reportStore.error = null // Clear any persistent errors on mount
-    const defaults = await staffStore.searchStaff({ search: '', limit: 1000 })
-    userOptions.value = defaults
+    try {
+      const defaults = await staffStore.searchStaff({ search: '', limit: STAFF_SEARCH_LIMIT })
+      userOptions.value = defaults
+    } catch (e) {
+      console.error('Error loading initial staff options:', e)
+      userOptions.value = []
+    }
 
     // Ensure siglas are loaded for colors
     await siglaStore.fetchSiglas()

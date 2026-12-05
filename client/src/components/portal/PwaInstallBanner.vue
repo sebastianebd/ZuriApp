@@ -33,23 +33,36 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 
-const deferredPrompt = ref<any>(null)
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
+
+const deferredPrompt = ref<BeforeInstallPromptEvent | null>(null)
 const canInstall = ref(false)
 const dismissed = ref(false)
 
-onMounted(() => {
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault()
-    deferredPrompt.value = e
-    canInstall.value = true
-  })
+function handleBeforeInstallPrompt(e: Event) {
+  e.preventDefault()
+  deferredPrompt.value = e as BeforeInstallPromptEvent
+  canInstall.value = true
+}
 
-  window.addEventListener('appinstalled', () => {
-    canInstall.value = false
-    deferredPrompt.value = null
-  })
+function handleAppInstalled() {
+  canInstall.value = false
+  deferredPrompt.value = null
+}
+
+onMounted(() => {
+  window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
+  window.addEventListener('appinstalled', handleAppInstalled)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
+  window.removeEventListener('appinstalled', handleAppInstalled)
 })
 
 async function promptInstall() {

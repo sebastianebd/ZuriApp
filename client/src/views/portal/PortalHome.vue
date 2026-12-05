@@ -13,6 +13,41 @@
       </span>
     </section>
 
+    <!-- Estado de Carga -->
+    <section
+      v-if="loading && !homeData"
+      class="state-card state-card--loading"
+      role="status"
+      data-test="portal-home-loading"
+    >
+      <div class="spinner-border spinner-border-sm" aria-hidden="true"></div>
+      <span>Cargando tu resumen de turnos...</span>
+    </section>
+
+    <!-- Estado de Error -->
+    <section
+      v-else-if="errorMessage && !homeData"
+      class="state-card state-card--error"
+      role="alert"
+      data-test="portal-home-error"
+    >
+      <div class="state-icon">
+        <i class="bi bi-exclamation-triangle-fill"></i>
+      </div>
+      <h3 class="state-title">No se pudo cargar tu resumen</h3>
+      <p class="state-desc">{{ errorMessage }}</p>
+      <button
+        type="button"
+        class="retry-btn"
+        data-test="portal-home-retry-btn"
+        @click="loadHome"
+      >
+        <i class="bi bi-arrow-clockwise me-1"></i>
+        Reintentar
+      </button>
+    </section>
+
+    <template v-else>
     <!-- 1. Tarjeta Destacada: Tu Próximo Turno -->
     <section
       v-if="nextShift"
@@ -132,6 +167,7 @@
         </div>
       </div>
     </section>
+    </template>
   </div>
 </template>
 
@@ -140,6 +176,8 @@ import { ref, computed, onMounted } from 'vue'
 import { usePortalStore } from '@/stores/portal.store'
 
 const portalStore = usePortalStore()
+const loading = ref(false)
+const errorMessage = ref<string | null>(null)
 
 const user = computed(() => portalStore.user)
 const userDisplayName = computed(() => {
@@ -164,13 +202,25 @@ const currentMonthName = computed(() => {
   return months[new Date().getMonth()]
 })
 
+async function loadHome() {
+  loading.value = true
+  errorMessage.value = null
+  try {
+    if (!portalStore.user) {
+      await portalStore.fetchMe()
+    }
+    if (!portalStore.homeData) {
+      await portalStore.fetchHome()
+    }
+  } catch {
+    errorMessage.value = 'Ocurrió un problema al conectar con el servidor. Intenta nuevamente.'
+  } finally {
+    loading.value = false
+  }
+}
+
 onMounted(async () => {
-  if (!portalStore.user) {
-    await portalStore.fetchMe()
-  }
-  if (!portalStore.homeData) {
-    await portalStore.fetchHome()
-  }
+  await loadHome()
 })
 
 function formatDate(dateStr: string): string {
@@ -519,5 +569,64 @@ async function handleDownloadAdvance() {
   text-align: center;
   font-size: t.$font-size-sm;
   color: t.$zuri-text-subtle;
+}
+
+.state-card {
+  background: t.$zuri-surface-raised;
+  border-radius: t.$radius-lg;
+  padding: t.$space-8 t.$space-4;
+  text-align: center;
+  box-shadow: t.$shadow-sm;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: t.$space-2;
+
+  &--loading {
+    color: t.$zuri-text-muted;
+    font-size: t.$font-size-sm;
+
+    .spinner-border {
+      color: t.$zuri-brand;
+    }
+  }
+
+  &--error {
+    border: 1px solid t.$zuri-danger-subtle;
+  }
+}
+
+.state-icon {
+  font-size: 1.75rem;
+  color: t.$zuri-danger;
+}
+
+.state-title {
+  font-size: t.$font-size-base;
+  font-weight: t.$font-weight-semi;
+  color: t.$zuri-text-heading;
+  margin: 0;
+}
+
+.state-desc {
+  font-size: t.$font-size-sm;
+  color: t.$zuri-text-muted;
+  margin: 0 0 t.$space-2;
+}
+
+.retry-btn {
+  border: none;
+  background: t.$zuri-brand;
+  color: #ffffff;
+  font-size: t.$font-size-sm;
+  font-weight: t.$font-weight-semi;
+  padding: t.$space-2 t.$space-4;
+  border-radius: t.$radius-md;
+  cursor: pointer;
+  transition: all t.$transition-base;
+
+  &:hover {
+    background: t.$zuri-brand-light;
+  }
 }
 </style>

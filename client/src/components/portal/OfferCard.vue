@@ -157,12 +157,14 @@ const formattedDates = computed(() => {
       day: '2-digit',
       month: '2-digit',
       year: 'numeric',
+      timeZone: 'UTC',
     })
 
     const endStr = end.toLocaleDateString('es-CL', {
       day: '2-digit',
       month: '2-digit',
       year: 'numeric',
+      timeZone: 'UTC',
     })
 
     return startStr === endStr ? startStr : `${startStr} al ${endStr}`

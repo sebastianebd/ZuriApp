@@ -5,6 +5,7 @@ import type {
   OfferScoringData,
 } from '../types/replacement-offer.types'
 import { useApiPrivate } from '../composables/useApi'
+import { useAuthStore } from './auth.store'
 import socket from '../plugins/socket'
 
 export const useReplacementOfferStore = defineStore('replacement-offer', () => {
@@ -120,14 +121,9 @@ export const useReplacementOfferStore = defineStore('replacement-offer', () => {
     socketBound = true
 
     if (!socket.connected && typeof socket.connect === 'function') {
-      try {
-        const rawAuth = sessionStorage.getItem('auth')
-        const token = rawAuth ? JSON.parse(rawAuth)?.accessToken : undefined
-        if (token) {
-          socket.auth = { ...socket.auth, token }
-        }
-      } catch {
-        // Ignorar
+      const token = useAuthStore().accessToken
+      if (token) {
+        socket.auth = { ...socket.auth, token }
       }
       socket.connect()
     }

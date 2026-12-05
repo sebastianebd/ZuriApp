@@ -85,8 +85,42 @@
       </button>
     </div>
 
+    <!-- Estado de Carga -->
+    <section
+      v-if="loading && !shiftsData"
+      class="state-card state-card--loading"
+      role="status"
+      data-test="portal-shifts-loading"
+    >
+      <div class="spinner-border spinner-border-sm" aria-hidden="true"></div>
+      <span>Cargando turnos del mes...</span>
+    </section>
+
+    <!-- Estado de Error -->
+    <section
+      v-else-if="errorMessage && !shiftsData"
+      class="state-card state-card--error"
+      role="alert"
+      data-test="portal-shifts-error"
+    >
+      <div class="state-icon">
+        <i class="bi bi-exclamation-triangle-fill"></i>
+      </div>
+      <h3 class="state-title">No se pudieron cargar tus turnos</h3>
+      <p class="state-desc">{{ errorMessage }}</p>
+      <button
+        type="button"
+        class="retry-btn"
+        data-test="portal-shifts-retry-btn"
+        @click="loadShifts"
+      >
+        <i class="bi bi-arrow-clockwise me-1"></i>
+        Reintentar
+      </button>
+    </section>
+
     <!-- ==================== SUB-PESTAÑA A: CALENDARIO DE TURNOS ==================== -->
-    <section v-if="activeTab === 'calendar'" data-test="calendar-section">
+    <section v-else-if="activeTab === 'calendar'" data-test="calendar-section">
       <!-- Alternador de Vista -->
       <div class="view-toggle">
         <span class="view-label">
@@ -258,6 +292,8 @@ const viewMode = ref<'grid' | 'list'>('grid')
 const contractFilter = ref<string>('Todos')
 
 const shiftsData = ref<PortalShiftsViewData | null>(null)
+const loading = ref(false)
+const errorMessage = ref<string | null>(null)
 const selectedShift = ref<PortalShiftItem | null>(null)
 const showDayDetail = ref(false)
 const targetedContractId = ref<string | null>(null)
@@ -307,16 +343,21 @@ onMounted(async () => {
 watch(
   () => [currentMonth.value, currentYear.value],
   async () => {
+    shiftsData.value = null
     await loadShifts()
   }
 )
 
 async function loadShifts() {
+  loading.value = true
+  errorMessage.value = null
   try {
     const data = await portalStore.fetchShifts(currentMonth.value, currentYear.value)
     shiftsData.value = data
-  } catch (error) {
-    console.error('Error cargando turnos del mes:', error)
+  } catch {
+    errorMessage.value = 'Ocurrió un problema al cargar la programación del mes. Intenta nuevamente.'
+  } finally {
+    loading.value = false
   }
 }
 
@@ -888,5 +929,64 @@ function getSiglaClass(sigla: string) {
   0%  { box-shadow: 0 0 0 0 rgba(27, 73, 101, 0.35); }
   70% { box-shadow: 0 0 0 8px rgba(27, 73, 101, 0); }
   100% { box-shadow: 0 0 0 0 rgba(27, 73, 101, 0); }
+}
+
+.state-card {
+  background: t.$zuri-surface-raised;
+  border-radius: t.$radius-lg;
+  padding: t.$space-8 t.$space-4;
+  text-align: center;
+  box-shadow: t.$shadow-sm;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: t.$space-2;
+
+  &--loading {
+    color: t.$zuri-text-muted;
+    font-size: t.$font-size-sm;
+
+    .spinner-border {
+      color: t.$zuri-brand;
+    }
+  }
+
+  &--error {
+    border: 1px solid t.$zuri-danger-subtle;
+  }
+}
+
+.state-icon {
+  font-size: 1.75rem;
+  color: t.$zuri-danger;
+}
+
+.state-title {
+  font-size: t.$font-size-base;
+  font-weight: t.$font-weight-semi;
+  color: t.$zuri-text-heading;
+  margin: 0;
+}
+
+.state-desc {
+  font-size: t.$font-size-sm;
+  color: t.$zuri-text-muted;
+  margin: 0 0 t.$space-2;
+}
+
+.retry-btn {
+  border: none;
+  background: t.$zuri-brand;
+  color: #ffffff;
+  font-size: t.$font-size-sm;
+  font-weight: t.$font-weight-semi;
+  padding: t.$space-2 t.$space-4;
+  border-radius: t.$radius-md;
+  cursor: pointer;
+  transition: all t.$transition-base;
+
+  &:hover {
+    background: t.$zuri-brand-light;
+  }
 }
 </style>

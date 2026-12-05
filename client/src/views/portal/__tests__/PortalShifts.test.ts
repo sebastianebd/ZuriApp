@@ -138,7 +138,8 @@ describe('PortalShifts.vue - Calendario Mensual vs Cartola de Reemplazos (TDD RE
     expect(downloadBtn.exists()).toBe(true)
     await downloadBtn.trigger('click')
 
-    expect(downloadSpy).toHaveBeenCalledWith(9, 2026)
+    const now = new Date()
+    expect(downloadSpy).toHaveBeenCalledWith(now.getMonth() + 1, now.getFullYear())
   })
 
   it('permite alternar entre la cuadrícula mensual y la lista cronológica', async () => {
@@ -295,6 +296,48 @@ describe('PortalShifts.vue - Calendario Mensual vs Cartola de Reemplazos (TDD RE
     const todayCell = wrapper.find(`[data-test="day-cell-${todayStr}"]`)
     expect(todayCell.exists()).toBe(true)
     expect(todayCell.classes()).toContain('is-today')
+  })
+
+  it('muestra estado Loading mientras carga fetchShifts y luego renderiza el calendario', async () => {
+    const portalStore = usePortalStore()
+    let resolveShifts!: (data: PortalShiftsViewData) => void
+    const pendingPromise = new Promise<PortalShiftsViewData>((resolve) => {
+      resolveShifts = resolve
+    })
+    vi.spyOn(portalStore, 'fetchShifts').mockReturnValue(pendingPromise)
+
+    const wrapper = mount(PortalShifts)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="portal-shifts-loading"]').exists()).toBe(true)
+
+    resolveShifts(mockShiftsData)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="portal-shifts-loading"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="calendar-section"]').exists()).toBe(true)
+  })
+
+  it('muestra estado Error visible con botón de reintento cuando fetchShifts rechaza y recupera al reintentar', async () => {
+    const portalStore = usePortalStore()
+    const fetchShiftsSpy = vi
+      .spyOn(portalStore, 'fetchShifts')
+      .mockRejectedValueOnce(new Error('No se pudo conectar'))
+      .mockResolvedValueOnce(mockShiftsData)
+
+    const wrapper = mount(PortalShifts)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="portal-shifts-error"]').exists()).toBe(true)
+    const retryBtn = wrapper.find('[data-test="portal-shifts-retry-btn"]')
+    expect(retryBtn.exists()).toBe(true)
+
+    await retryBtn.trigger('click')
+    await flushPromises()
+
+    expect(fetchShiftsSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="portal-shifts-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="calendar-section"]').exists()).toBe(true)
   })
 })
 

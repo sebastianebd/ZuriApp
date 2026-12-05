@@ -39,16 +39,15 @@ export function setupAxiosInterceptors() {
     async (error) => {
       const prevRequest = error?.config
 
-      if ((error?.response?.status === 401 || error?.response?.status === 403) && !prevRequest.sent) {
+      if (error?.response?.status === 401 && prevRequest && !prevRequest.sent) {
         prevRequest.sent = true
         try {
           const newAccessToken = await refreshTokenFn()
           prevRequest.headers['Authorization'] = `Bearer ${newAccessToken}`
           return axiosPrivateInstance(prevRequest)
         } catch (refreshError) {
-          console.error('Auto-logout failed, forcing redirect', refreshError)
           await logoutFn()
-          window.location.href = '/login'
+          window.location.href = '/'
           return Promise.reject(refreshError)
         }
       }

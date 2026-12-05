@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import type { AlertDTO } from '../types/alert.types'
 import * as AlertService from '../services/alert.service'
 import { useApiPrivate } from '../composables/useApi'
+import { useAuthStore } from './auth.store'
 import socket from '../plugins/socket'
 
 export const useAlertStore = defineStore('alert', () => {
@@ -112,14 +113,9 @@ export const useAlertStore = defineStore('alert', () => {
     socketBound = true
 
     if (!socket.connected && typeof socket.connect === 'function') {
-      try {
-        const rawAuth = sessionStorage.getItem('auth')
-        const token = rawAuth ? JSON.parse(rawAuth)?.accessToken : undefined
-        if (token) {
-          socket.auth = { ...socket.auth, token }
-        }
-      } catch {
-        // Ignorar
+      const token = useAuthStore().accessToken
+      if (token) {
+        socket.auth = { ...socket.auth, token }
       }
       socket.connect()
     }

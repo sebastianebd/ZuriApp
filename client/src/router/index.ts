@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import type { NavigationGuardNext, RouteLocationNormalized } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.store'
 
 import AuthLayout from '@/components/layout/AuthLayout.vue'
@@ -135,7 +136,6 @@ const router = createRouter({
     {
       path: '/portal',
       component: () => import('@/views/portal/PortalLayout.vue'),
-      beforeEnter: portalAuthGuard,
       children: [
         { path: '', redirect: { name: 'portal-home' } },
         {
@@ -164,7 +164,11 @@ const router = createRouter({
   ]
 })
 
-export async function portalAuthGuard(to: any, from: any, next: any) {
+export async function portalAuthGuard(
+  to: RouteLocationNormalized,
+  _from: RouteLocationNormalized,
+  next: NavigationGuardNext
+) {
   const { usePortalStore } = await import('@/stores/portal.store')
   const portalStore = usePortalStore()
 
@@ -175,7 +179,7 @@ export async function portalAuthGuard(to: any, from: any, next: any) {
     }
   }
 
-  if (to.meta?.requiresHonorario && !portalStore.isHonorario) {
+  if (to.matched.some((r) => r.meta.requiresHonorario) && !portalStore.isHonorario) {
     return next({ name: 'portal-home' })
   }
 
@@ -183,9 +187,22 @@ export async function portalAuthGuard(to: any, from: any, next: any) {
 }
 
 router.beforeEach(async (to, from, next) => {
+  if (to.path.startsWith('/portal') && to.name !== 'portal-login') {
+    return portalAuthGuard(to, from, next)
+  }
+
+  if (to.meta.requiresGuestPwa) {
+    const { usePortalStore } = await import('@/stores/portal.store')
+    const portalStore = usePortalStore()
+    if (portalStore.isAuthenticated) {
+      return next({ name: 'portal-home' })
+    }
+    return next()
+  }
+
   const authStore = useAuthStore()
 
-  if (to.meta.requiresAuth && !authStore.isAuthenticated) {
+  if (to.matched.some((r) => r.meta.requiresAuth) && !authStore.isAuthenticated) {
     return next({ name: 'login', query: { redirect: to.fullPath } })
   }
 

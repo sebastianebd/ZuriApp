@@ -1,14 +1,15 @@
 import axios from 'axios'
 import type {
-  PwaUserProfile,
   PortalHomeData,
   UserPreferencesDTO,
   PwaOpenOfferItem,
   PwaMyApplicationItem,
 } from '@/types/portal.types'
 
+const apiBase = (import.meta.env.VITE_API_URI || '/api').replace(/\/$/, '')
+
 const portalApi = axios.create({
-  baseURL: '/api/pwa',
+  baseURL: `${apiBase}/pwa`,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -16,7 +17,7 @@ const portalApi = axios.create({
 })
 
 const offersApi = axios.create({
-  baseURL: '/api/replacement-offers',
+  baseURL: `${apiBase}/replacement-offers`,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',

@@ -443,7 +443,6 @@ const openApplicantsModal = async (offer: ReplacementOfferItem) => {
 
   try {
     const data = await store.fetchScoring(offer.id)
-    console.log('[openApplicantsModal] fetchScoring data:', data)
     if (data) {
       isCallList.value = data.isCallList
       currentCandidates.value = data.candidates || []
@@ -471,12 +470,6 @@ const handleAward = async (staffId: string) => {
     lastAwardMessage.value = res.message || 'Turno adjudicado exitosamente.'
   } catch (err: any) {
     alert(err.message || 'Error al adjudicar turno')
-  }
-}
-
-const handleCancel = async (offerId: string) => {
-  if (confirm('¿Estás segura de anular esta convocatoria?')) {
-    await store.cancelOffer(offerId)
   }
 }
 

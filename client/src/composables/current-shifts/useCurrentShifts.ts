@@ -58,7 +58,9 @@ export function useCurrentShifts(props: {
           if (typeof localStorage !== 'undefined') {
             try {
               localStorage.removeItem('zuriapp_shifts_selected_service')
-            } catch {}
+            } catch {
+              // Ignorar si localStorage no está disponible en el navegador
+            }
           }
         }
       }

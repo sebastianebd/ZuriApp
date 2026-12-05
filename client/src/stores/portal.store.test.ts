@@ -29,7 +29,9 @@ vi.mock('@/services/portal.service', () => ({
 vi.mock('@/plugins/socket', () => ({
   default: {
     connected: false,
+    auth: {},
     connect: vi.fn(),
+    disconnect: vi.fn(),
     emit: vi.fn(),
     on: vi.fn(),
     off: vi.fn(),
@@ -164,5 +166,69 @@ describe('portal.store.ts - Notificaciones de Convocatorias en Bolsa (TDD RED)',
 
     // Debe disparar el refresco de getHome
     expect(portalService.getHome).toHaveBeenCalled()
+  })
+
+  it('verifyOtp NO guarda zuriapp_pwa_token en localStorage ni setupSocketListeners lo lee', async () => {
+    vi.mocked(portalService.verifyOtp).mockResolvedValueOnce({
+      success: true,
+      token: 'should-not-be-stored-in-localstorage',
+      user: mockHonorario,
+    })
+
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem')
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+
+    const store = usePortalStore()
+    await store.verifyOtp('12.345.678-9', '123456')
+
+    expect(localStorage.getItem('zuriapp_pwa_token')).toBeNull()
+    expect(setItemSpy).not.toHaveBeenCalledWith('zuriapp_pwa_token', expect.anything())
+
+    getItemSpy.mockClear()
+    store.setupSocketListeners()
+
+    expect(getItemSpy).not.toHaveBeenCalledWith('zuriapp_pwa_token')
+    expect((socket as unknown as { auth?: Record<string, unknown> }).auth?.pwaToken).toBeUndefined()
+
+    getItemSpy.mockRestore()
+    setItemSpy.mockRestore()
+  })
+
+  it('logout() limpia listeners de socket, desconecta, vacía notificaciones y claves locales, y permite revincular listeners', async () => {
+    vi.mocked(portalService.logout).mockResolvedValueOnce({
+      success: true,
+      message: 'Sesión cerrada',
+    })
+
+    localStorage.setItem('portal_acknowledged_notifs', JSON.stringify({ 'notif-1': '2026-10-01T00:00:00Z' }))
+    localStorage.setItem('portal_deleted_notifs', JSON.stringify(['notif-2']))
+
+    const store = usePortalStore()
+    store.user = mockHonorario
+    store.isAuthenticated = true
+    store.setupSocketListeners()
+
+    expect(socket.on).toHaveBeenCalledTimes(3)
+    vi.mocked(socket.on).mockClear()
+
+    await store.logout()
+
+    expect(socket.off).toHaveBeenCalledWith('offer:created')
+    expect(socket.off).toHaveBeenCalledWith('offer:awarded')
+    expect(socket.off).toHaveBeenCalledWith('turn:update')
+    expect(socket.disconnect).toHaveBeenCalledTimes(1)
+    expect(store.notifications).toEqual([])
+    expect(store.user).toBeNull()
+    expect(store.isAuthenticated).toBe(false)
+    expect(store.homeData).toBeNull()
+    expect(store.shiftsData).toBeNull()
+    expect(localStorage.getItem('portal_acknowledged_notifs')).toBeNull()
+    expect(localStorage.getItem('portal_deleted_notifs')).toBeNull()
+
+    // Debe poder volver a vincular listeners tras logout (socketBound = false)
+    store.setupSocketListeners()
+    expect(socket.on).toHaveBeenCalledWith('offer:created', expect.any(Function))
+    expect(socket.on).toHaveBeenCalledWith('offer:awarded', expect.any(Function))
+    expect(socket.on).toHaveBeenCalledWith('turn:update', expect.any(Function))
   })
 })

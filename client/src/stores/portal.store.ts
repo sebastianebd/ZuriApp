@@ -113,16 +113,12 @@ export const usePortalStore = defineStore('portal', () => {
     isLoading.value = true
     try {
       const response = await portalService.verifyOtp(rut, otp)
-      user.value = response.user || (response as any).data?.staff || (response as any).data?.user || null
-      isAuthenticated.value = !!user.value
-      const token = (response as any).token || (response as any).data?.token
-      if (token) {
-        try {
-          localStorage.setItem('zuriapp_pwa_token', token)
-        } catch {
-          // Ignorar
-        }
+      const payload = response as {
+        user?: PwaUserProfile
+        data?: { staff?: PwaUserProfile; user?: PwaUserProfile }
       }
+      user.value = payload.user || payload.data?.staff || payload.data?.user || null
+      isAuthenticated.value = !!user.value
       return response
     } finally {
       isLoading.value = false
@@ -132,10 +128,14 @@ export const usePortalStore = defineStore('portal', () => {
   async function fetchMe() {
     try {
       const response = await portalService.getMe()
-      user.value = response.user || (response as any).data?.staff || (response as any).data?.user || null
+      const payload = response as {
+        user?: PwaUserProfile
+        data?: { staff?: PwaUserProfile; user?: PwaUserProfile }
+      }
+      user.value = payload.user || payload.data?.staff || payload.data?.user || null
       isAuthenticated.value = !!user.value
       return user.value
-    } catch (error) {
+    } catch {
       user.value = null
       isAuthenticated.value = false
       return null
@@ -261,10 +261,21 @@ export const usePortalStore = defineStore('portal', () => {
     } catch {
       // Ignore logout errors
     } finally {
+      if (socket) {
+        socket.off('offer:created')
+        socket.off('offer:awarded')
+        socket.off('turn:update')
+        if (typeof socket.disconnect === 'function') {
+          socket.disconnect()
+        }
+      }
+      socketBound = false
+      notifications.value = []
       try {
-        localStorage.removeItem('zuriapp_pwa_token')
+        localStorage.removeItem('portal_acknowledged_notifs')
+        localStorage.removeItem('portal_deleted_notifs')
       } catch {
-        // ignore
+        // Ignore localStorage error
       }
       user.value = null
       isAuthenticated.value = false
@@ -304,15 +315,6 @@ export const usePortalStore = defineStore('portal', () => {
     if (socketBound || !socket) return
     socketBound = true
 
-    try {
-      const pwaToken = localStorage.getItem('zuriapp_pwa_token')
-      if (pwaToken) {
-        socket.auth = { ...socket.auth, pwaToken }
-      }
-    } catch {
-      // Ignorar
-    }
-
     if (!socket.connected) {
       socket.connect()
     }
@@ -321,27 +323,39 @@ export const usePortalStore = defineStore('portal', () => {
       await syncOpenOffersNotifications()
     })
 
-    socket.on('offer:awarded', async (payload: any) => {
-      if (user.value && payload?.staffId === user.value.id) {
-        const notifId = `notif-rep-awarded-${payload.replacementId || payload.offerId || Date.now()}`
-        if (!notifications.value.some((n) => n.id === notifId)) {
-          notifications.value.unshift({
-            id: notifId,
-            type: 'replacement_assigned',
-            title: '¡Turno Adjudicado!',
-            message: payload.message || `Has sido seleccionado/a para el reemplazo en ${payload.serviceName || 'Servicio'} (${payload.tipo_turno || ''}). Revisa tus turnos en el calendario.`,
-            date: new Date().toISOString(),
-            acknowledged: false,
-          })
-        }
-        await fetchHome()
-        if (shiftsData.value) {
-          await fetchShifts(shiftsData.value.period.month, shiftsData.value.period.year)
+    socket.on(
+      'offer:awarded',
+      async (payload: {
+        staffId?: string
+        replacementId?: string
+        offerId?: string
+        message?: string
+        serviceName?: string
+        tipo_turno?: string
+      }) => {
+        if (user.value && payload?.staffId === user.value.id) {
+          const notifId = `notif-rep-awarded-${payload.replacementId || payload.offerId || Date.now()}`
+          if (!notifications.value.some((n) => n.id === notifId)) {
+            notifications.value.unshift({
+              id: notifId,
+              type: 'replacement_assigned',
+              title: '¡Turno Adjudicado!',
+              message:
+                payload.message ||
+                `Has sido seleccionado/a para el reemplazo en ${payload.serviceName || 'Servicio'} (${payload.tipo_turno || ''}). Revisa tus turnos en el calendario.`,
+              date: new Date().toISOString(),
+              acknowledged: false,
+            })
+          }
+          await fetchHome()
+          if (shiftsData.value) {
+            await fetchShifts(shiftsData.value.period.month, shiftsData.value.period.year)
+          }
         }
       }
-    })
+    )
 
-    socket.on('turn:update', async (payload: any) => {
+    socket.on('turn:update', async (payload: { staffId?: string }) => {
       if (user.value && payload?.staffId === user.value.id) {
         await fetchHome()
         if (shiftsData.value) {

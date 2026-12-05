@@ -572,8 +572,7 @@ const fetchBlockedDates = async (IStaff: IStaff) => {
       end: a.end_date ? new Date(a.end_date) : new Date(2100, 0, 1)
     }))
     return [...absenceDates, ...occupiedDates, ...shiftRanges]
-  } catch (error) {
-    console.error(`Error fetching blocked dates for ${IStaff.rut}:`, error)
+  } catch {
     return []
   }
 }

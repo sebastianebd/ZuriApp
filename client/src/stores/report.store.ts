@@ -138,7 +138,7 @@ export const useReportStore = defineStore('report', () => {
       const apiPrivate: AxiosInstance = authStore.usePrivateApi()
       const data = await ReportService.fetchServicePdf(apiPrivate, { month, year, serviceId })
       if (data.signedUrl) {
-        window.open(data.signedUrl, '_blank')
+        window.open(data.signedUrl, '_blank', 'noopener,noreferrer')
       }
     } catch (err: any) {
       error.value = err.response?.data?.error || 'El PDF no se encuentra disponible.'

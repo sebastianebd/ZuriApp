@@ -89,4 +89,26 @@ describe('OfferCard.vue - Tarjeta de Convocatoria Móvil (TDD RED)', () => {
     const applyBtn = wrapper.find('[data-test="apply-btn"]')
     expect(applyBtn.attributes('disabled')).toBeDefined()
   })
+
+  it('formatea fechas calendario en UTC sin desfase de día (2026-10-05T00:00:00.000Z -> día 05, nunca 04)', () => {
+    const localeSpy = vi.spyOn(Date.prototype, 'toLocaleDateString')
+    const midnightUtcOffer: PwaOpenOfferItem = {
+      ...mockOffer,
+      fecha_inicio: '2026-10-05T00:00:00.000Z',
+      fecha_termino: '2026-10-05T00:00:00.000Z',
+    }
+
+    const wrapper = mount(OfferCard, {
+      props: { offer: midnightUtcOffer },
+    })
+
+    const datesText = wrapper.find('[data-test="offer-dates"]').text()
+    expect(datesText).toMatch(/05[-/]10[-/]2026/)
+    expect(datesText).not.toMatch(/04[-/]10[-/]2026/)
+    expect(localeSpy).toHaveBeenCalledWith(
+      'es-CL',
+      expect.objectContaining({ timeZone: 'UTC' })
+    )
+    localeSpy.mockRestore()
+  })
 })

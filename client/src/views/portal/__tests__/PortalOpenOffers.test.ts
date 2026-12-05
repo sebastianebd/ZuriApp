@@ -223,4 +223,46 @@ describe('PortalOpenOffers.vue - Tablón Móvil de la Bolsa de Reemplazos (TDD R
     await viewShiftsBtn.trigger('click')
     expect(mockPush).toHaveBeenCalledWith('/portal/shifts')
   })
+
+  it('formatea fechas de postulaciones en UTC (día 05, nunca 04) y appliedAt en America/Santiago', async () => {
+    const localeSpy = vi.spyOn(Date.prototype, 'toLocaleDateString')
+    const utcApps: PwaMyApplicationItem[] = [
+      {
+        offerId: 'offer-tz',
+        serviceName: 'UCI Adulto',
+        positionName: 'TENS UCI',
+        tipo_turno: 'Largo',
+        fecha_inicio: '2026-10-05T00:00:00.000Z',
+        fecha_termino: '2026-10-06T00:00:00.000Z',
+        appliedAt: '2026-10-05T01:30:00.000Z',
+        status: 'pending',
+        statusLabel: 'En postulación',
+        statusColor: 'warning',
+      },
+    ]
+
+    vi.spyOn(portalService, 'getOpenOffers').mockResolvedValue([])
+    vi.spyOn(portalService, 'getMyApplications').mockResolvedValue(utcApps)
+
+    const wrapper = mount(PortalOpenOffers)
+    await flushPromises()
+
+    await wrapper.find('[data-test="tab-my-applications"]').trigger('click')
+    await flushPromises()
+
+    const appItem = wrapper.find('[data-test="application-item"]')
+    const dateRangeText = appItem.find('.detail-date').text()
+    expect(dateRangeText).toMatch(/0?5[-/]10/)
+    expect(dateRangeText).toMatch(/0?6[-/]10/)
+    expect(dateRangeText).not.toMatch(/0?4[-/]10/)
+    expect(localeSpy).toHaveBeenCalledWith(
+      'es-CL',
+      expect.objectContaining({ timeZone: 'UTC' })
+    )
+    expect(localeSpy).toHaveBeenCalledWith(
+      'es-CL',
+      expect.objectContaining({ timeZone: 'America/Santiago' })
+    )
+    localeSpy.mockRestore()
+  })
 })

@@ -317,6 +317,7 @@ const formatDate = (dateStr?: string) => {
     return new Date(dateStr).toLocaleDateString('es-CL', {
       day: '2-digit',
       month: '2-digit',
+      timeZone: 'UTC',
     })
   } catch {
     return dateStr
@@ -331,6 +332,7 @@ const formatDateTime = (dateStr?: string) => {
       month: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
+      timeZone: 'America/Santiago',
     })
   } catch {
     return dateStr
