@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import axios from "axios";
 import logger from "../../config/logger.config";
 import { generalLimiter } from "../../config/limiter.config";
+import env from "../../config/env.config";
 
 const router = Router();
 
@@ -11,6 +12,10 @@ const router = Router();
 // Este endpoint actúa como un proxy reverso ligero que reenvía los eventos desde nuestro dominio.
 // [SECURITY] Rate-limited para prevenir uso como amplificador DoS.
 router.post("/tunnel", generalLimiter, async (req: Request, res: Response) => {
+  if (env.isLocal) {
+    return res.status(204).end();
+  }
+
   try {
     const envelope = req.body;
 

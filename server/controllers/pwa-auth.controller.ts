@@ -1,5 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import PwaAuthService from '../services/pwa-auth.service';
+import env from '../config/env.config';
+
+export const getPwaCookieOptions = () => ({
+  httpOnly: true,
+  secure: env.isDeployed,
+  sameSite: (env.isDeployed ? 'none' : 'lax') as 'none' | 'lax',
+});
 
 export const requestOtpHandler = async (
   req: Request,
@@ -31,9 +38,7 @@ export const verifyOtpHandler = async (
     const { token, profile } = await PwaAuthService.verifyOtp(rut, otp);
 
     res.cookie('zuriapp_pwa_session', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
+      ...getPwaCookieOptions(),
       maxAge: 30 * 24 * 60 * 60 * 1000, // 30 días
     });
 
@@ -92,10 +97,7 @@ export const logoutHandler = async (
   next: NextFunction
 ) => {
   try {
-    res.clearCookie('zuriapp_pwa_session', {
-      httpOnly: true,
-      sameSite: 'lax',
-    });
+    res.clearCookie('zuriapp_pwa_session', getPwaCookieOptions());
 
     return res.status(200).json({
       success: true,

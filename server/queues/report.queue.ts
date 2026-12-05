@@ -206,7 +206,7 @@ export const setupReportClosureWorker = () => {
             usersData,
           );
 
-          // 6. Subir PDF a S3/MinIO
+          // 6. Subir PDF a S3 / RustFS
           const s3Key = `reportes/${year}/${String(month).padStart(2, "0")}/${serviceId}.pdf`;
           await uploadToS3(s3Key, pdfBuffer, "application/pdf");
           pdfUrls.set(serviceId, s3Key);

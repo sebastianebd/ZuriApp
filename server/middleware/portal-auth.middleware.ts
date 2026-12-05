@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import Staff from '../models/staff.model';
+import env from '../config/env.config';
 import { PORTAL_JWT_SECRET } from '../services/pwa-auth.service';
 
 export const portalAuthMiddleware = async (
@@ -17,7 +18,7 @@ export const portalAuthMiddleware = async (
       });
     }
 
-    const secret = PORTAL_JWT_SECRET;
+    const secret = env.JWT_PORTAL_SECRET || PORTAL_JWT_SECRET;
 
     let decoded: any;
     try {

@@ -1,4 +1,4 @@
-import allowedOrigins from "./allowedOrigins.config";
+import { getAllowedOrigins } from "./allowedOrigins.config";
 import { CorsOptions } from "cors";
 
 const corsOptions: CorsOptions = {
@@ -9,10 +9,13 @@ const corsOptions: CorsOptions = {
     origin: string | undefined,
     callback: (err: Error | null, allow?: boolean) => void,
   ) => {
-    if (!origin || allowedOrigins.includes(origin)) {
+    const normalizedOrigin = origin?.trim().replace(/\/$/, "");
+    if (!normalizedOrigin || getAllowedOrigins().includes(normalizedOrigin)) {
       callback(null, true);
     } else {
-      callback(new Error("Bloqueado por política CORS"));
+      const corsError: any = new Error("Bloqueado por política CORS");
+      corsError.status = 403;
+      callback(corsError);
     }
   },
   // Credenciales Obligatorias

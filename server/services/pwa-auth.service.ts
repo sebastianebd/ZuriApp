@@ -1,12 +1,16 @@
+import crypto from 'crypto';
 import Staff from '../models/staff.model';
 import * as redisConfig from '../config/redis.config';
 import notificationService from './notification.service';
 import jwt from 'jsonwebtoken';
 import { PwaStaffProfileDTO, RequestOtpResponseDTO } from '../types/pwa-auth.types';
 import logger from '../config/logger.config';
+import env from '../config/env.config';
+import { maskPhone, maskRut } from '../utils/mask.util';
 
-export const PORTAL_JWT_SECRET =
-  process.env.JWT_PORTAL_SECRET || process.env.ACCESS_TOKEN_SECRET || 'zuriapp_pwa_secret_2026';
+export { maskPhone, maskRut };
+
+export const PORTAL_JWT_SECRET = env.JWT_PORTAL_SECRET;
 
 export const normalizeRut = (rut: string): string => {
   const cleaned = rut.replace(/[\.\s]/g, '').toUpperCase();
@@ -16,14 +20,6 @@ export const normalizeRut = (rut: string): string => {
     return `${cuerpo}-${dv}`;
   }
   return cleaned;
-};
-
-export const maskPhone = (phone?: string): string => {
-  if (!phone) return 'tu número registrado';
-  const digits = phone.replace(/\D/g, '');
-  if (digits.length < 4) return 'tu número registrado';
-  const lastFour = digits.slice(-4);
-  return `+56 9 •••• ${lastFour}`;
 };
 
 export class PwaAuthService {
@@ -50,7 +46,7 @@ export class PwaAuthService {
       throw error;
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = crypto.randomInt(100000, 1000000).toString();
     const otpKey = `pwa:otp:${cleanRut}`;
 
     // TTL de 10 minutos (600s)
@@ -59,7 +55,13 @@ export class PwaAuthService {
     const currentAttempts = attempts ? Number(attempts) : 0;
     await redisConfig.set(rateLimitKey, currentAttempts + 1, 600);
 
-    logger.info(`[PWA-OTP] 📲 Código de verificación generado para ${cleanRut}: ${otp}`);
+    if (env.isLocal) {
+      logger.info('\n======================================================');
+      logger.info(`📱 [LOCAL ONLY] WhatsApp OTP para ${cleanRut}: ${otp}`);
+      logger.info('======================================================\n');
+    } else {
+      logger.info(`[PWA-OTP] Código de verificación generado para RUT ${maskRut(cleanRut)}`);
+    }
 
     const wasDelivered = await notificationService.sendOTP(staff.phone, otp);
 
@@ -67,7 +69,9 @@ export class PwaAuthService {
 
     const message = wasDelivered
       ? 'Código de verificación enviado a tu número de WhatsApp.'
-      : 'No fue posible entregar el mensaje por WhatsApp. Si estás en entorno local, revisa la consola del servidor.';
+      : env.isLocal
+        ? 'No fue posible entregar el mensaje por WhatsApp. Si estás en entorno local, revisa la consola del servidor.'
+        : 'No fue posible entregar el mensaje por WhatsApp en este momento. Por favor intenta nuevamente en unos minutos.';
 
     return {
       success: true,
@@ -85,15 +89,29 @@ export class PwaAuthService {
   ): Promise<{ token: string; profile: PwaStaffProfileDTO }> {
     const cleanRut = normalizeRut(rut);
     const otpKey = `pwa:otp:${cleanRut}`;
+    const verifyAttemptsKey = `pwa:verify_attempts:${cleanRut}`;
+
+    const failedAttempts = await redisConfig.get(verifyAttemptsKey);
+    if (failedAttempts && Number(failedAttempts) >= 5) {
+      await redisConfig.del(otpKey);
+      const error: any = new Error(
+        'Has superado el límite de intentos de verificación. Solicita un nuevo código.'
+      );
+      error.status = 429;
+      throw error;
+    }
 
     const storedOtp = await redisConfig.get(otpKey);
     if (!storedOtp || storedOtp !== otp) {
+      const currentFailed = failedAttempts ? Number(failedAttempts) : 0;
+      await redisConfig.set(verifyAttemptsKey, currentFailed + 1, 600);
       const error: any = new Error('Código de verificación inválido o expirado');
       error.status = 400;
       throw error;
     }
 
     await redisConfig.del(otpKey);
+    await redisConfig.del(verifyAttemptsKey);
 
     const staff = await Staff.findOne({
       $or: [{ rut: rut.trim().toUpperCase() }, { rut: cleanRut }],
@@ -107,7 +125,7 @@ export class PwaAuthService {
       throw error;
     }
 
-    const secret = PORTAL_JWT_SECRET;
+    const secret = env.JWT_PORTAL_SECRET || PORTAL_JWT_SECRET;
 
     const token = jwt.sign(
       {

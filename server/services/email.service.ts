@@ -1,14 +1,15 @@
 import { Resend } from "resend";
 import { emailConfig } from "../config/email.config";
 import logger from "../config/logger.config";
+import env from "../config/env.config";
 
 // --- Inicialización de Resend ---
 // Inicializamos el cliente de correo solo si existe una API Key.
-// Esto permite arrancar el servidor en entornos de desarrollo local sin configurar credenciales de email reales.
+// En entorno local por defecto operamos en modo simulado por consola.
 let resend: Resend | null = null;
 if (emailConfig.resendApiKey) {
   resend = new Resend(emailConfig.resendApiKey);
-} else {
+} else if (!env.isLocal || env.ALLOW_REAL_EXTERNAL_APIS) {
   logger.warn(
     "[EmailService] RESEND_API_KEY no encontrada. El envío de correos está deshabilitado.",
   );
@@ -82,6 +83,13 @@ const getWelcomeTemplate = (
 
 // --- Métodos del Servicio ---
 
+const logLocalResetLink = (to: string, link: string, reason: string) => {
+  logger.info("\n======================================================");
+  logger.info(`✉️  [LOCAL EMAIL SIMULADO - ${reason}] Destinatario: ${to}`);
+  logger.info(`🔗 Enlace de Activación/Reset: ${link}`);
+  logger.info("======================================================\n");
+};
+
 const sendWelcomeEmail = async (
   to: string,
   nombre: string,
@@ -93,15 +101,22 @@ const sendWelcomeEmail = async (
   const subject = isReset
     ? "ZuriApp - Restablecer Contraseña"
     : "Bienvenido/a a ZuriApp - Activa tu cuenta";
+
+  if (env.isLocal && !env.ALLOW_REAL_EXTERNAL_APIS) {
+    logLocalResetLink(to, resetLink, "MODO LOCAL");
+    return { id: "local-simulated-email" };
+  }
+
   try {
-    if (!resend) {
-      logger.warn(
-        `[EmailService] Saltando envío a ${to} (Sin API Key configurada)`,
-      );
-      return null;
+    const client =
+      emailConfig.resendApiKey ? resend || new Resend(emailConfig.resendApiKey) : null;
+
+    if (!client) {
+      logger.error("[EmailService] RESEND_API_KEY ausente.");
+      throw new Error("Configuración de correo faltante");
     }
 
-    const { data, error } = await resend.emails.send({
+    const { data, error } = await client.emails.send({
       from: emailConfig.from,
       to: [to],
       subject,
@@ -118,9 +133,11 @@ const sendWelcomeEmail = async (
     );
     return data;
   } catch (error: any) {
-    // Propagación de Error:
-    // Lanzamos el error para que BullMQ (si se usa) pueda reintentar el trabajo más tarde (estrategia de Retry).
     logger.error(`Falló envío de email a ${to}:`, error.message);
+    if (env.isLocal) {
+      logLocalResetLink(to, resetLink, "FALLBACK ERROR RESEND");
+      return { id: "local-fallback-email" };
+    }
     throw error;
   }
 };
@@ -132,7 +149,16 @@ const sendTemplatedEmail = async (
   context: any
 ) => {
   if (template === "otl-welcome") {
-    return sendWelcomeEmail(to, context.nombre || context.name, context.rut, context.resetLink || context.token, context.isReset);
+    const resolvedResetLink =
+      context.resetLink ||
+      (context.token ? `${env.CLIENT_URL}/setup-password?token=${context.token}` : "");
+    return sendWelcomeEmail(
+      to,
+      context.nombre || context.name,
+      context.rut,
+      resolvedResetLink,
+      context.isReset,
+    );
   }
   throw new Error(`Template ${template} not found`);
 };

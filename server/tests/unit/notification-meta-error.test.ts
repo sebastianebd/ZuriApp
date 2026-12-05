@@ -32,6 +32,7 @@ vi.mock('../../config/redis.config', () => ({
 describe('Notification Service & PWA OTP - Manejo de Errores Meta API (TDD RED)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.ALLOW_REAL_EXTERNAL_APIS = 'true';
     process.env.WHATSAPP_TOKEN = '  EAAG_MOCK_TOKEN_WITH_SPACES  \r\n';
     process.env.WHATSAPP_PHONE_ID = '  944309542097074  \n';
     process.env.WHATSAPP_VERSION = 'v20.0';

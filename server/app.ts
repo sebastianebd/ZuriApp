@@ -1,13 +1,10 @@
-import express, { Request, Response } from "express";
+import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import corsOptions from "./config/cors.config";
 import errorHandlerMiddleware from "./middleware/errorHandler.middleware";
 import { globalLimiter } from "./config/limiter.config";
 import helmet from "helmet";
-
-import swaggerUi from "swagger-ui-express";
-import swaggerSpecs from "./config/swagger.config";
 
 import morgan from "morgan";
 import logger from "./config/logger.config";
@@ -85,13 +82,14 @@ app.use(cors(corsOptions));
 app.use(globalLimiter);
 
 // Logging: Usar formato combinado + token de usuario personalizado.
-// Omitir logging para el polling del dashboard de BullMQ para reducir ruido.
+// Omitir logging para el polling del dashboard de BullMQ y health checks para reducir ruido.
 app.use(
   morgan(
     ":remote-addr :user :method :url :status :res[content-length] - :response-time ms",
     {
       stream: { write: (message: string) => logger.info(message.trim()) },
-      skip: (req: Request) => req.url.startsWith("/admin/queues"),
+      skip: (req: Request) =>
+        req.path.startsWith("/admin/queues") || req.path === "/api/auth/health",
     },
   ),
 );
@@ -100,7 +98,30 @@ app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 app.use(cookieParser());
 
-app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpecs));
+if (!env.isProduction) {
+  const swaggerUi = require("swagger-ui-express");
+  let swaggerMod: any;
+  try {
+    swaggerMod = require("./config/swagger.config");
+  } catch {
+    swaggerMod = require("./config/swagger.config.ts");
+  }
+  const swaggerSpecs = swaggerMod.default || swaggerMod;
+  const swaggerAuthGuard = (req: Request, res: Response, next: NextFunction) => {
+    if (env.isProduction) {
+      return res.status(404).json({ error: "404 Not Found" });
+    }
+    if (env.isStaging) {
+      return basicAuth({
+        users: { [env.BULL_BOARD_USER]: env.BULL_BOARD_PASS },
+        challenge: true,
+      })(req, res, next);
+    }
+    return next();
+  };
+  app.use("/api-docs", swaggerAuthGuard, swaggerUi.serve, swaggerUi.setup(swaggerSpecs));
+  logger.info("📄 Swagger UI disponible en /api-docs");
+}
 
 app.use("/api/auth", authRoutes);
 app.use("/api/reemplazos", replacementRoutes);
@@ -149,15 +170,13 @@ createBullBoard({
 });
 
 // Proteger Dashboard con Basic Auth para prevenir acceso público a datos de trabajos.
-const dashboardUser = env.BULL_BOARD_USER;
-const dashboardPass = env.BULL_BOARD_PASS;
-
 app.use(
   "/admin/queues",
-  basicAuth({
-    users: { [dashboardUser]: dashboardPass },
-    challenge: true,
-  }),
+  (req: Request, res: Response, next: NextFunction) =>
+    basicAuth({
+      users: { [env.BULL_BOARD_USER]: env.BULL_BOARD_PASS },
+      challenge: true,
+    })(req, res, next),
   serverAdapter.getRouter(),
 );
 

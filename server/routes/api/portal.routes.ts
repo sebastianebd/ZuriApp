@@ -23,12 +23,17 @@ import {
   updatePreferencesSchema,
 } from '../../schemas/portal-shift.schema';
 import portalAuthMiddleware from '../../middleware/portal-auth.middleware';
+import { authLimiter } from '../../config/limiter.config';
+import { verifyCsrfOrigin } from '../../middleware/csrf-origin.middleware';
 
 const router = Router();
 
-// Rutas de autenticación PWA (públicas)
-router.post('/auth/request-otp', validateSchema(requestOtpSchema), requestOtpHandler);
-router.post('/auth/verify-otp', validateSchema(verifyOtpSchema), verifyOtpHandler);
+// Rutas de autenticación PWA (públicas, protegidas con rate limiting)
+router.post('/auth/request-otp', authLimiter, validateSchema(requestOtpSchema), requestOtpHandler);
+router.post('/auth/verify-otp', authLimiter, validateSchema(verifyOtpSchema), verifyOtpHandler);
+
+// Mitigación CSRF en rutas mutadoras autenticadas por cookie (SameSite=None en desplegados)
+router.use(verifyCsrfOrigin);
 
 // Rutas autenticadas PWA (protegidas por portalAuthMiddleware)
 router.get('/auth/me', portalAuthMiddleware, getMeHandler);

@@ -15,6 +15,7 @@ vi.mock('axios');
 describe('Notification Service - Soporte de Plantillas Meta (Templates) para OTP (TDD RED)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    process.env.ALLOW_REAL_EXTERNAL_APIS = 'true';
     process.env.WHATSAPP_TOKEN = 'VALID_META_TOKEN';
     process.env.WHATSAPP_PHONE_ID = '1260506263821088';
     process.env.WHATSAPP_VERSION = 'v18.0';
