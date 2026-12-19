@@ -108,6 +108,9 @@ describe("Segregación y Blindaje de Entornos (Local vs Stage vs Production)", (
         BULL_BOARD_USER: "zuri_ops",
         BULL_BOARD_PASS: "StrongPass#2026!",
         RESEND_API_KEY: "re_test_123",
+        VAPID_PUBLIC_KEY: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+        VAPID_PRIVATE_KEY: "test_vapid_private_key_123456",
+        VAPID_SUBJECT: "mailto:soporte@zuriapp.cl",
       };
 
       expect(() => validateDeployedEnv(baseDeployedEnv)).not.toThrow();

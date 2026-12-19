@@ -50,12 +50,25 @@ export function validateDeployedEnv(targetEnv: NodeJS.ProcessEnv = process.env):
     "BULL_BOARD_USER",
     "BULL_BOARD_PASS",
     "RESEND_API_KEY",
+    "VAPID_PUBLIC_KEY",
+    "VAPID_PRIVATE_KEY",
+    "VAPID_SUBJECT",
   ];
 
   const missing = requiredEnvVars.filter((key) => !targetEnv[key]?.trim());
   if (missing.length > 0) {
     throw new Error(
       `CRITICAL ERROR: Faltan variables de entorno obligatorias en ${appEnv}: ${missing.join(", ")}`,
+    );
+  }
+
+  const vapidSubject = targetEnv.VAPID_SUBJECT!.trim();
+  if (
+    !vapidSubject.startsWith("mailto:") &&
+    !vapidSubject.startsWith("https://")
+  ) {
+    throw new Error(
+      `CRITICAL ERROR: VAPID_SUBJECT inválido en ${appEnv}. Debe comenzar con 'mailto:' o 'https://'.`,
     );
   }
 
@@ -219,6 +232,20 @@ const env = {
   },
   get BULL_BOARD_PASS(): string {
     return process.env.BULL_BOARD_PASS || (this.isDeployed ? "" : "admin");
+  },
+
+  // Web Push (VAPID)
+  get VAPID_PUBLIC_KEY(): string {
+    return process.env.VAPID_PUBLIC_KEY?.trim() || "";
+  },
+  get VAPID_PRIVATE_KEY(): string {
+    return process.env.VAPID_PRIVATE_KEY?.trim() || "";
+  },
+  get VAPID_SUBJECT(): string {
+    if (this.isDeployed) {
+      return process.env.VAPID_SUBJECT?.trim() || "";
+    }
+    return process.env.VAPID_SUBJECT?.trim() || "mailto:soporte@zuriapp.cl";
   },
 };
 

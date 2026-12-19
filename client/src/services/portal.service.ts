@@ -8,7 +8,7 @@ import type {
 
 const apiBase = (import.meta.env.VITE_API_URI || '/api').replace(/\/$/, '')
 
-const portalApi = axios.create({
+export const portalApi = axios.create({
   baseURL: `${apiBase}/pwa`,
   withCredentials: true,
   headers: {

@@ -62,27 +62,182 @@
         <div class="prefs-section">
           <h3 class="prefs-title">Preferencias de notificación</h3>
 
-          <div class="pref-row">
-            <div class="pref-text">
-              <label
-                class="pref-label"
-                for="quietHoursSwitch"
+          <div class="prefs-list">
+            <!-- Notificaciones Push Nativas (4 estados async) -->
+            <div class="pref-row pref-row--stacked" data-test="push-notifications-section">
+              <div class="pref-row-main">
+                <div class="pref-text">
+                  <label
+                    class="pref-label"
+                    for="pushNotificationsSwitch"
+                  >
+                    Notificaciones en este dispositivo
+                  </label>
+                  <span v-if="pushStore.isLoading" class="pref-desc" data-test="push-status-loading">
+                    Actualizando notificaciones...
+                  </span>
+                  <span
+                    v-else-if="!pushStore.isSupported"
+                    class="pref-desc"
+                    data-test="push-status-unsupported"
+                  >
+                    Este navegador no soporta notificaciones push nativas
+                  </span>
+                  <span
+                    v-else-if="pushStore.permission === 'denied'"
+                    class="pref-desc pref-desc--warning"
+                    data-test="push-status-denied"
+                  >
+                    Bloqueadas en el navegador. Habilítalas en la configuración del sitio.
+                  </span>
+                  <span
+                    v-else-if="pushStore.isSubscribed"
+                    class="pref-desc pref-desc--success"
+                    data-test="push-status-success"
+                  >
+                    Activas en este dispositivo
+                  </span>
+                  <span v-else class="pref-desc" data-test="push-status-empty">
+                    Activa avisos nativos para cambios de turno y convocatorias
+                  </span>
+                </div>
+
+                <div class="pref-control">
+                  <span
+                    v-if="pushStore.isLoading"
+                    class="spinner-border spinner-border-sm text-primary"
+                    role="status"
+                    aria-label="Cargando"
+                  ></span>
+                  <input
+                    v-else
+                    id="pushNotificationsSwitch"
+                    class="form-check-input toggle-switch"
+                    type="checkbox"
+                    role="switch"
+                    :checked="pushStore.isSubscribed"
+                    :disabled="!pushStore.isSupported || pushStore.permission === 'denied'"
+                    data-test="push-notifications-switch"
+                    @change="togglePushNotifications(($event.target as HTMLInputElement).checked)"
+                  />
+                </div>
+              </div>
+
+              <div
+                v-if="pushStore.error"
+                class="pref-error"
+                role="alert"
+                data-test="push-status-error"
               >
-                Horario silencioso anti-fatiga
-              </label>
-              <span class="pref-desc">
-                No recibir alertas de bolsa entre 22:00 y 07:00 hrs
-              </span>
+                <i class="bi bi-exclamation-triangle-fill me-1"></i>
+                <span>{{ pushStore.error }}</span>
+              </div>
             </div>
-            <input
-              id="quietHoursSwitch"
-              class="form-check-input toggle-switch"
-              type="checkbox"
-              role="switch"
-              :checked="isQuietHoursEnabled"
-              data-test="quiet-hours-switch"
-              @change="toggleQuietHours(($event.target as HTMLInputElement).checked)"
-            />
+
+            <!-- Cambios y cancelaciones de turno -->
+            <div class="pref-row">
+              <div class="pref-text">
+                <label
+                  class="pref-label"
+                  for="shiftChangesSwitch"
+                >
+                  Cambios y cancelaciones de turno
+                </label>
+                <span class="pref-desc">
+                  Avisos nativos cuando se modifica o cancela un turno asignado
+                </span>
+              </div>
+              <input
+                id="shiftChangesSwitch"
+                class="form-check-input toggle-switch"
+                type="checkbox"
+                role="switch"
+                :checked="isShiftChangesEnabled"
+                data-test="shift-changes-switch"
+                @change="togglePreference('shiftChanges', ($event.target as HTMLInputElement).checked)"
+              />
+            </div>
+
+            <!-- Recordatorio diario de turnos -->
+            <div class="pref-row">
+              <div class="pref-text">
+                <label
+                  class="pref-label"
+                  for="shiftRemindersSwitch"
+                >
+                  Recordatorio de próximo turno
+                </label>
+                <span class="pref-desc">
+                  Aviso diario a las 18:00 hrs cuando tienes turno al día siguiente
+                </span>
+              </div>
+              <input
+                id="shiftRemindersSwitch"
+                class="form-check-input toggle-switch"
+                type="checkbox"
+                role="switch"
+                :checked="isShiftRemindersEnabled"
+                data-test="shift-reminders-switch"
+                @change="togglePreference('shiftReminders', ($event.target as HTMLInputElement).checked)"
+              />
+            </div>
+
+            <!-- Convocatorias de Bolsa de Reemplazos -->
+            <div class="pref-row">
+              <div class="pref-text">
+                <label
+                  class="pref-label"
+                  for="openCallsSwitch"
+                >
+                  Convocatorias de bolsa de reemplazos
+                </label>
+                <span class="pref-desc">
+                  Recibir avisos de nuevas ofertas y resultados de postulación
+                </span>
+              </div>
+              <input
+                id="openCallsSwitch"
+                class="form-check-input toggle-switch"
+                type="checkbox"
+                role="switch"
+                :checked="isOpenCallsEnabled"
+                data-test="open-calls-switch"
+                @change="togglePreference('openCallsEnabled', ($event.target as HTMLInputElement).checked)"
+              />
+            </div>
+
+            <!-- Horario silencioso -->
+            <div class="pref-row">
+              <div class="pref-text">
+                <label
+                  class="pref-label"
+                  for="quietHoursSwitch"
+                >
+                  Horario silencioso anti-fatiga
+                </label>
+                <span class="pref-desc">
+                  No recibir alertas de bolsa entre 22:00 y 07:00 hrs
+                </span>
+              </div>
+              <input
+                id="quietHoursSwitch"
+                class="form-check-input toggle-switch"
+                type="checkbox"
+                role="switch"
+                :checked="isQuietHoursEnabled"
+                data-test="quiet-hours-switch"
+                @change="toggleQuietHours(($event.target as HTMLInputElement).checked)"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="prefError"
+            class="pref-error mt-2"
+            role="alert"
+            data-test="pref-error"
+          >
+            {{ prefError }}
           </div>
         </div>
 
@@ -104,11 +259,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { usePortalStore } from '@/stores/portal.store'
+import { usePushNotificationStore } from '@/stores/push-notification.store'
 
-defineProps<{
+const props = defineProps<{
   modelValue: boolean
 }>()
 
@@ -118,6 +274,8 @@ const emit = defineEmits<{
 
 const router = useRouter()
 const portalStore = usePortalStore()
+const pushStore = usePushNotificationStore()
+const prefError = ref<string | null>(null)
 
 const user = computed(() => portalStore.user)
 
@@ -128,15 +286,64 @@ const userInitials = computed(() => {
   return (first + last).toUpperCase() || 'U'
 })
 
+const isShiftChangesEnabled = computed(() => {
+  return user.value?.notificationPreferences?.shiftChanges ?? true
+})
+
+const isShiftRemindersEnabled = computed(() => {
+  return user.value?.notificationPreferences?.shiftReminders ?? true
+})
+
+const isOpenCallsEnabled = computed(() => {
+  return user.value?.notificationPreferences?.openCallsEnabled ?? true
+})
+
 const isQuietHoursEnabled = computed(() => {
   return user.value?.notificationPreferences?.quietHours?.enabled ?? true
 })
+
+onMounted(() => {
+  if (props.modelValue) {
+    void pushStore.init()
+  }
+})
+
+watch(
+  () => props.modelValue,
+  (isOpen) => {
+    if (isOpen) {
+      prefError.value = null
+      void pushStore.init()
+    }
+  }
+)
 
 function close() {
   emit('update:modelValue', false)
 }
 
+async function togglePushNotifications(enabled: boolean) {
+  if (enabled) {
+    await pushStore.subscribe()
+  } else {
+    await pushStore.unsubscribe()
+  }
+}
+
+async function togglePreference(
+  key: 'shiftChanges' | 'shiftReminders' | 'openCallsEnabled',
+  enabled: boolean
+) {
+  prefError.value = null
+  try {
+    await portalStore.updatePreferences({ [key]: enabled })
+  } catch {
+    prefError.value = 'No se pudo guardar tu preferencia. Intenta nuevamente.'
+  }
+}
+
 async function toggleQuietHours(enabled: boolean) {
+  prefError.value = null
   try {
     await portalStore.updatePreferences({
       quietHours: {
@@ -145,8 +352,8 @@ async function toggleQuietHours(enabled: boolean) {
         end: '07:00',
       },
     })
-  } catch (error) {
-    console.error('Error actualizando horario silencioso:', error)
+  } catch {
+    prefError.value = 'No se pudo actualizar el horario silencioso. Intenta nuevamente.'
   }
 }
 
@@ -319,13 +526,39 @@ async function handleLogout() {
   margin: 0 0 t.$space-3;
 }
 
+.prefs-list {
+  display: flex;
+  flex-direction: column;
+  gap: t.$space-2;
+}
+
 .pref-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: t.$space-4;
+  padding: t.$space-3 t.$space-4;
   background: t.$zuri-surface;
   border-radius: t.$radius-md;
+
+  &--stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: t.$space-2;
+  }
+}
+
+.pref-row-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+}
+
+.pref-control {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
 }
 
 .pref-text {
@@ -343,8 +576,26 @@ async function handleLogout() {
 }
 
 .pref-desc {
+  display: block;
   font-size: t.$font-size-xs;
   color: t.$zuri-text-muted;
+
+  &--success {
+    color: t.$zuri-brand;
+    font-weight: t.$font-weight-medium;
+  }
+
+  &--warning {
+    color: t.$zuri-warning;
+  }
+}
+
+.pref-error {
+  font-size: t.$font-size-xs;
+  color: t.$zuri-danger;
+  background: t.$zuri-danger-subtle;
+  padding: t.$space-2 t.$space-3;
+  border-radius: t.$radius-sm;
 }
 
 .toggle-switch {

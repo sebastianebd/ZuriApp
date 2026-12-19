@@ -26,13 +26,31 @@ const authRateLimiter = rateLimit({
     "Demasiados intentos de inicio de sesión, por favor intente nuevamente en 15 minutos.",
 });
 
+const pushSubscriptionRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message:
+      "Demasiadas solicitudes de suscripción push, por favor intente nuevamente en 15 minutos.",
+  },
+});
+
 const globalLimiter = (req: Request, res: Response, next: NextFunction) =>
   env.isDeployed ? globalRateLimiter(req, res, next) : next();
 
 const authLimiter = (req: Request, res: Response, next: NextFunction) =>
   env.isDeployed ? authRateLimiter(req, res, next) : next();
 
-export { globalLimiter, authLimiter };
+const pushSubscriptionLimiter = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => (env.isDeployed ? pushSubscriptionRateLimiter(req, res, next) : next());
+
+export { globalLimiter, authLimiter, pushSubscriptionLimiter };
 
 // generalLimiter: alias de globalLimiter para rutas públicas y proxies de terceros.
 // ponytail: mismo límite que globalLimiter (100 req/15min) — suficiente para ICS y Sentry tunnel.

@@ -77,6 +77,7 @@ dist
 
 # Service worker
 sw.*
+!client/src/sw.ts
 
 # macOS
 .DS_Store
@@ -86,3 +87,6 @@ sw.*
 
 # Agents DOCS
 .specs
+
+# Graphify local knowledge graph
+graphify-out/

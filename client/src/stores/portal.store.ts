@@ -2,12 +2,14 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import portalService from '@/services/portal.service'
 import socket from '@/plugins/socket'
+import { usePushNotificationStore } from '@/stores/push-notification.store'
 import type {
   PwaUserProfile,
   PortalHomeData,
   PortalShiftsViewData,
   UserPreferencesDTO,
   PortalNotification,
+  PortalSocketNotificationPayload,
 } from '@/types/portal.types'
 
 export const usePortalStore = defineStore('portal', () => {
@@ -119,6 +121,10 @@ export const usePortalStore = defineStore('portal', () => {
       }
       user.value = payload.user || payload.data?.staff || payload.data?.user || null
       isAuthenticated.value = !!user.value
+      if (isAuthenticated.value) {
+        const pushStore = usePushNotificationStore()
+        await pushStore.syncOnLogin()
+      }
       return response
     } finally {
       isLoading.value = false
@@ -256,6 +262,8 @@ export const usePortalStore = defineStore('portal', () => {
   }
 
   async function logout() {
+    const pushStore = usePushNotificationStore()
+    await pushStore.resetForLogout()
     try {
       await portalService.logout()
     } catch {
@@ -265,6 +273,7 @@ export const usePortalStore = defineStore('portal', () => {
         socket.off('offer:created')
         socket.off('offer:awarded')
         socket.off('turn:update')
+        socket.off('portal:notification')
         if (typeof socket.disconnect === 'function') {
           socket.disconnect()
         }
@@ -361,6 +370,24 @@ export const usePortalStore = defineStore('portal', () => {
         if (shiftsData.value) {
           await fetchShifts(shiftsData.value.period.month, shiftsData.value.period.year)
         }
+      }
+    })
+
+    socket.on('portal:notification', (payload: PortalSocketNotificationPayload) => {
+      if (!payload?.id) return
+      const deletedIds = getDeletedIds()
+      if (
+        !notifications.value.some((n) => n.id === payload.id) &&
+        !deletedIds.includes(payload.id)
+      ) {
+        notifications.value.unshift({
+          id: payload.id,
+          type: payload.type,
+          title: payload.title,
+          message: payload.message,
+          date: payload.date || new Date().toISOString(),
+          acknowledged: false,
+        })
       }
     })
   }

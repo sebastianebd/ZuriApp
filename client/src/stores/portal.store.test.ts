@@ -208,7 +208,7 @@ describe('portal.store.ts - Notificaciones de Convocatorias en Bolsa (TDD RED)',
     store.isAuthenticated = true
     store.setupSocketListeners()
 
-    expect(socket.on).toHaveBeenCalledTimes(3)
+    expect(socket.on).toHaveBeenCalledTimes(4)
     vi.mocked(socket.on).mockClear()
 
     await store.logout()
@@ -216,6 +216,7 @@ describe('portal.store.ts - Notificaciones de Convocatorias en Bolsa (TDD RED)',
     expect(socket.off).toHaveBeenCalledWith('offer:created')
     expect(socket.off).toHaveBeenCalledWith('offer:awarded')
     expect(socket.off).toHaveBeenCalledWith('turn:update')
+    expect(socket.off).toHaveBeenCalledWith('portal:notification')
     expect(socket.disconnect).toHaveBeenCalledTimes(1)
     expect(store.notifications).toEqual([])
     expect(store.user).toBeNull()
@@ -230,5 +231,6 @@ describe('portal.store.ts - Notificaciones de Convocatorias en Bolsa (TDD RED)',
     expect(socket.on).toHaveBeenCalledWith('offer:created', expect.any(Function))
     expect(socket.on).toHaveBeenCalledWith('offer:awarded', expect.any(Function))
     expect(socket.on).toHaveBeenCalledWith('turn:update', expect.any(Function))
+    expect(socket.on).toHaveBeenCalledWith('portal:notification', expect.any(Function))
   })
 })

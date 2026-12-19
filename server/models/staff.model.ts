@@ -1,5 +1,14 @@
 import mongoose, { Document, Schema } from "mongoose";
 
+export interface IPushSubscription {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  createdAt: Date;
+}
+
 export interface IStaff extends Document {
   rut: string;
   firstName: string;
@@ -24,6 +33,7 @@ export interface IStaff extends Document {
       end: string;
     };
   };
+  pushSubscriptions?: IPushSubscription[];
   isDeleted: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -79,6 +89,21 @@ const StaffSchema: Schema = new Schema(
         start: { type: String, default: "22:00" },
         end: { type: String, default: "07:00" },
       },
+    },
+    pushSubscriptions: {
+      type: [
+        {
+          _id: false,
+          endpoint: { type: String, required: true, trim: true },
+          keys: {
+            p256dh: { type: String, required: true },
+            auth: { type: String, required: true },
+          },
+          createdAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+      select: false,
     },
     isDeleted: {
       type: Boolean,

@@ -15,6 +15,11 @@ import {
   getReplacementVoucherHandler,
   updatePreferencesHandler,
 } from '../../controllers/pwa-shifts.controller';
+import {
+  getVapidPublicKeyHandler,
+  subscribePushHandler,
+  unsubscribePushHandler,
+} from '../../controllers/push-subscription.controller';
 import { validateSchema } from '../../middleware/validate.middleware';
 import { validateObjectId } from '../../middleware/validate-object-id.middleware';
 import { requestOtpSchema, verifyOtpSchema } from '../../schemas/pwa-auth.schema';
@@ -24,8 +29,12 @@ import {
   updatePreferencesSchema,
   portalMonthYearQuerySchema,
 } from '../../schemas/portal-shift.schema';
+import {
+  pushSubscriptionSchema,
+  pushUnsubscribeSchema,
+} from '../../schemas/push-subscription.schema';
 import portalAuthMiddleware from '../../middleware/portal-auth.middleware';
-import { authLimiter } from '../../config/limiter.config';
+import { authLimiter, pushSubscriptionLimiter } from '../../config/limiter.config';
 import { verifyCsrfOrigin } from '../../middleware/csrf-origin.middleware';
 
 const router = Router();
@@ -70,6 +79,23 @@ router.patch(
   portalAuthMiddleware,
   validateSchema(updatePreferencesSchema),
   updatePreferencesHandler
+);
+
+// Notificaciones Web Push (PWA)
+router.get('/push/vapid-public-key', portalAuthMiddleware, getVapidPublicKeyHandler);
+router.post(
+  '/push/subscribe',
+  pushSubscriptionLimiter,
+  portalAuthMiddleware,
+  validateSchema(pushSubscriptionSchema),
+  subscribePushHandler
+);
+router.post(
+  '/push/unsubscribe',
+  pushSubscriptionLimiter,
+  portalAuthMiddleware,
+  validateSchema(pushUnsubscribeSchema),
+  unsubscribePushHandler
 );
 
 export default router;

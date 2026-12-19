@@ -139,12 +139,26 @@ export interface PwaMyApplicationItem {
 
 export interface PortalNotification {
   id: string;
-  type: 'schedule_published' | 'replacement_assigned' | 'offer_published' | 'announcement';
+  type:
+    | 'schedule_published'
+    | 'replacement_assigned'
+    | 'offer_published'
+    | 'shift_cancelled'
+    | 'offer_finalized'
+    | 'announcement';
   title: string;
   message: string;
   date: string;
   acknowledged: boolean;
   acknowledgedAt?: string;
   serviceName?: string;
+}
+
+export interface PortalSocketNotificationPayload {
+  id: string;
+  type: 'shift_cancelled' | 'offer_finalized' | 'replacement_assigned' | 'offer_published';
+  title: string;
+  message: string;
+  date: string;
 }
 
