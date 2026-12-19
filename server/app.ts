@@ -30,6 +30,7 @@ if (!env.isTest) {
   require("./jobs/replacement.cron");
   require("./jobs/report-closure.cron");
   require("./jobs/alerts.cron");
+  require("./jobs/notification-daily.cron");
 }
 
 // IMPORT HOISTING

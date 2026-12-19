@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import * as Sentry from "@sentry/node";
 import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
 import isSameOrAfter from "dayjs/plugin/isSameOrAfter";
 import isoWeek from "dayjs/plugin/isoWeek";
@@ -9,6 +10,7 @@ import Replacement from "../models/replacement.model";
 import { ShiftExceptionModel } from "../models/shift-exception.model";
 import { TurnSigla } from "../models/turn-sigla.model";
 import socketService from "./socket.service";
+import notificationService from "./notification.service";
 import logger from "../config/logger.config";
 import { AppError } from "../errors/app-error";
 import { AlertDTO, AlertsListResponse } from "../types/alert.types";
@@ -26,6 +28,53 @@ dayjs.extend(isSameOrAfter);
 dayjs.extend(isoWeek);
 
 export class AlertService {
+  /**
+   * Notifica fire-and-forget a los coordinadores del servicio ante alertas críticas nuevas.
+   */
+  private notifyCriticalAlertCoordinators(
+    serviceId: string,
+    alert: {
+      ruleId: string;
+      severity: string;
+      message: string;
+      date?: Date | string;
+    },
+  ): void {
+    if (alert.severity !== "critical") return;
+
+    void (async () => {
+      const service = await Service.findById(serviceId)
+        .select("nombre coordinadores supervisor jefe_servicio")
+        .lean();
+
+      if (!service) return;
+
+      const rawCoordinators =
+        Array.isArray(service.coordinadores) && service.coordinadores.length > 0
+          ? service.coordinadores
+          : [service.supervisor, service.jefe_servicio].filter(Boolean);
+
+      const coordinatorIds = rawCoordinators
+        .map((id) => id?.toString() ?? "")
+        .filter(Boolean);
+
+      if (coordinatorIds.length === 0) return;
+
+      await notificationService.notifyNormativeAlert(coordinatorIds, {
+        ruleId: alert.ruleId,
+        severity: alert.severity,
+        message: alert.message,
+        serviceName: service.nombre,
+        date: alert.date,
+      });
+    })().catch((err: unknown) => {
+      logger.error(
+        `[AlertService] Error notificando alerta crítica ${alert.ruleId} para servicio ${serviceId}: ${err}`,
+      );
+      Sentry.captureException(err);
+    });
+  }
+
   /**
    * Obtiene la lista de alertas filtrada por servicio y/o estado,
    * calculando unreadCount y la distribución por severidad.
@@ -632,6 +681,10 @@ export class AlertService {
           });
           activeKeySet.add(dedupKey);
           socketService.emitAlertNew(serviceId, newAlert);
+          this.notifyCriticalAlertCoordinators(
+            (newAlert.serviceId || serviceId).toString(),
+            newAlert,
+          );
         }
       } catch (err: any) {
         // En caso de conflicto de índice único de concurrencia, omitimos silenciosamente
@@ -871,6 +924,7 @@ export class AlertService {
             });
             activeOpsKeySet.add(key);
             socketService.emitAlertNew(serviceId, created);
+            this.notifyCriticalAlertCoordinators(serviceId, created);
             totalNew++;
           } catch (err: any) {
             if (err.code !== 11000) {

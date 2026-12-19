@@ -2,6 +2,7 @@ import axios from "axios";
 import * as Sentry from "@sentry/node";
 import logger from "../config/logger.config";
 import staffService from "./staff.service";
+import Staff from "../models/staff.model";
 import { IReplacement } from "../models/replacement.model";
 import env from "../config/env.config";
 import { maskPhone } from "../utils/mask.util";
@@ -9,6 +10,12 @@ import {
   getChileMonthYear,
   isWithinQuietHoursChile,
 } from "../utils/date.util";
+import webPushService from "./web-push.service";
+import type {
+  SendWebPushOptions,
+  WebPushPayload,
+  WebPushSendResult,
+} from "../types/web-push.types";
 
 /**
  * Servicio de Notificaciones Multicanal.
@@ -56,6 +63,41 @@ interface ShiftAssignmentNotificationInput {
   start_date: Date | string;
   end_date?: Date | string;
 }
+
+export interface UpcomingShiftDetails {
+  date: string; // YYYY-MM-DD
+  serviceName?: string;
+  shiftLabel: string;
+  entryTime?: string;
+  exitTime?: string;
+  serviceId?: string;
+  now?: Date | string;
+}
+
+export interface ShiftAssignedDetails {
+  serviceName?: string;
+  tipoTurno: string;
+  fechaInicio: Date | string;
+  fechaTermino?: Date | string;
+  serviceId?: string;
+  now?: Date | string;
+}
+
+export interface NormativeAlertDetails {
+  ruleId: string;
+  severity: string;
+  message: string;
+  serviceName?: string;
+  date?: Date | string;
+}
+
+const formatCalendarDateEsCl = (date: Date | string): string => {
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) {
+    return String(date);
+  }
+  return parsed.toLocaleDateString("es-CL", { timeZone: "UTC" });
+};
 
 const getAxiosErrorMessage = (error: unknown): string => {
   const err = error as AxiosLikeError | undefined;
@@ -424,18 +466,205 @@ async function sendOTP(phone: string, otp: string): Promise<boolean> {
   return await sendWhatsApp(phone, message);
 }
 
+/**
+ * Envía invitación de acceso al Portal PWA por WhatsApp.
+ * Enlace directo a `${env.CLIENT_URL}/portal/login` SIN token JWT en URL (flujo RUT + OTP).
+ */
+async function sendPortalMagicLink(staffId: string): Promise<boolean> {
+  try {
+    const staff = await Staff.findOne({
+      _id: staffId,
+      isDeleted: false,
+      isActive: true,
+    })
+      .select("firstName lastName phone")
+      .lean();
+
+    if (!staff || !staff.phone) {
+      logger.warn(
+        `[SendPortalMagicLink] Omitiendo envío. Staff ${staffId} no encontrado, inactivo o sin teléfono.`,
+      );
+      return false;
+    }
+
+    const portalLoginUrl = `${env.CLIENT_URL.replace(/\/+$/, "")}/portal/login`;
+    const fullName = `${staff.firstName} ${staff.lastName}`.trim();
+
+    const message =
+      `👋 Hola *${fullName}*, ya puedes acceder a tu Portal del Funcionario en *ZuriApp*.\n\n` +
+      `📲 Ingresa con tu RUT y solicita tu código de verificación en:\n` +
+      `${portalLoginUrl}`;
+
+    return await notificationService.sendWhatsApp(staff.phone, message);
+  } catch (error: unknown) {
+    Sentry.captureException(error);
+    logger.error(
+      `[SendPortalMagicLink] Error enviando invitación PWA a staff ${staffId}: ${error}`,
+    );
+    return false;
+  }
+}
+
+async function sendWebPush(
+  staffId: string,
+  payload: WebPushPayload,
+  options?: SendWebPushOptions,
+): Promise<WebPushSendResult> {
+  return await webPushService.sendToStaff(staffId, payload, options);
+}
+
+/**
+ * Envía recordatorio de turno del día siguiente vía Web Push (sin PII de saliente ni motivo).
+ */
+async function notifyUpcomingShift(
+  staffId: string,
+  details: UpcomingShiftDetails,
+): Promise<WebPushSendResult> {
+  const schedulePart =
+    details.entryTime && details.exitTime
+      ? ` (${details.entryTime}–${details.exitTime})`
+      : "";
+  const servicePart = details.serviceName ? ` en ${details.serviceName}` : "";
+
+  const payload: WebPushPayload = {
+    title: "Recordatorio de turno mañana",
+    body: `Mañana (${details.date}) tienes turno ${details.shiftLabel}${schedulePart}${servicePart}.`,
+    tag: `shift-reminder-${details.date}`,
+    data: {
+      url: "/portal/shifts",
+      type: "shift_reminder",
+    },
+  };
+
+  return await notificationService.sendWebPush(staffId, payload, {
+    serviceId: details.serviceId,
+    now: details.now,
+  });
+}
+
+/**
+ * Notifica asignación formal de turno/reemplazo vía Web Push (sin PII de saliente ni motivo).
+ */
+async function notifyShiftAssigned(
+  staffId: string,
+  details: ShiftAssignedDetails,
+): Promise<WebPushSendResult> {
+  const startLabel = formatCalendarDateEsCl(details.fechaInicio);
+  const endLabel = details.fechaTermino
+    ? ` al ${formatCalendarDateEsCl(details.fechaTermino)}`
+    : "";
+  const servicePart = details.serviceName ? ` en ${details.serviceName}` : "";
+
+  const payload: WebPushPayload = {
+    title: "Nuevo turno asignado",
+    body: `Se te asignó turno ${details.tipoTurno}${servicePart} (${startLabel}${endLabel}). Revisa tu calendario.`,
+    tag: `shift-assigned-${startLabel}`,
+    data: {
+      url: "/portal/shifts",
+      type: "shift_assigned",
+    },
+  };
+
+  return await notificationService.sendWebPush(staffId, payload, {
+    serviceId: details.serviceId,
+    now: details.now,
+  });
+}
+
+/**
+ * Envía alertas normativas/operativas críticas a coordinadores del servicio vía WhatsApp.
+ * Resiliente: nunca lanza excepción ni expone PII sin enmascarar fuera de local.
+ */
+async function notifyNormativeAlert(
+  staffIds: string[],
+  details: NormativeAlertDetails,
+): Promise<void> {
+  try {
+    const uniqueIds = Array.from(
+      new Set(staffIds.map((id) => id.toString()).filter(Boolean)),
+    );
+    if (uniqueIds.length === 0) return;
+
+    const coordinators = await Staff.find({
+      _id: { $in: uniqueIds },
+      isDeleted: false,
+      isActive: true,
+    })
+      .select("firstName lastName phone notificationPreferences")
+      .lean();
+
+    const datePart = details.date
+      ? `\n📅 *Fecha:* ${formatCalendarDateEsCl(details.date)}`
+      : "";
+    const servicePart = details.serviceName
+      ? `\n🏥 *Servicio:* ${details.serviceName}`
+      : "";
+
+    const isCritical = details.severity === "critical";
+
+    for (const coordinator of coordinators) {
+      if (!coordinator.phone) {
+        logger.warn(
+          `[NotifyNormativeAlert] Coordinador ${coordinator._id.toString()} sin teléfono; omitido.`,
+        );
+        continue;
+      }
+
+      if (!isCritical && isQuietHoursActiveForStaff(coordinator)) {
+        logger.info(
+          `[NotifyNormativeAlert] Envío omitido por Quiet Hours para ${maskPhone(coordinator.phone)}`,
+        );
+        continue;
+      }
+
+      const text =
+        `⚠️ *Alerta ZuriApp (${details.ruleId})*` +
+        servicePart +
+        datePart +
+        `\n🔎 *Severidad:* ${details.severity.toUpperCase()}` +
+        `\n📝 ${details.message}`;
+
+      try {
+        await notificationService.sendWhatsApp(coordinator.phone, text);
+      } catch (sendErr: unknown) {
+        Sentry.captureException(sendErr);
+        logger.error(
+          `[NotifyNormativeAlert] Fallo enviando WhatsApp a ${maskPhone(coordinator.phone)}: ${sendErr}`,
+        );
+      }
+    }
+  } catch (error: unknown) {
+    Sentry.captureException(error);
+    logger.error(
+      `[NotifyNormativeAlert] Error general notificando alerta ${details.ruleId}: ${error}`,
+    );
+  }
+}
+
+const notificationService = {
+  notifyReplacement,
+  notifyShiftAssignment,
+  sendWhatsApp,
+  sendWhatsAppTemplate,
+  sendOTP,
+  sendPortalMagicLink,
+  sendWebPush,
+  notifyUpcomingShift,
+  notifyShiftAssigned,
+  notifyNormativeAlert,
+};
+
 export {
   sendWhatsApp,
   sendWhatsAppTemplate,
   notifyReplacement,
   notifyShiftAssignment,
   sendOTP,
+  sendPortalMagicLink,
+  sendWebPush,
+  notifyUpcomingShift,
+  notifyShiftAssigned,
+  notifyNormativeAlert,
 };
 
-export default {
-  notifyReplacement,
-  notifyShiftAssignment,
-  sendWhatsApp,
-  sendWhatsAppTemplate,
-  sendOTP,
-};
+export default notificationService;

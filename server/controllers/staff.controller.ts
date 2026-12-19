@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import staffService from '../services/staff.service';
 import logger from '../config/logger.config';
 import { AuthRequest } from "../middleware/authentication.middleware";
@@ -84,6 +84,23 @@ export const getAllStaff = async (req: AuthRequest, res: Response) => {
     logger.error(`Error in getAllStaff: ${error.message}`);
     const statusCode = error.statusCode || error.status || 500;
     res.status(statusCode).json({ success: false, message: error.message || "Error al obtener staff" });
+  }
+};
+
+export const sendPortalInvite = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+) => {
+  try {
+    const userRoleLevel = req.staff?.roleId?.level || 0;
+    await staffService.sendPortalInvite(req.params.id, userRoleLevel);
+    res.status(200).json({
+      success: true,
+      message: "Invitación PWA enviada",
+    });
+  } catch (error: unknown) {
+    next(error);
   }
 };
 

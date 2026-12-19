@@ -1,10 +1,12 @@
 import mongoose from 'mongoose';
+import * as Sentry from '@sentry/node';
 import ReplacementOffer from '../models/replacement-offer.model';
 import Replacement from '../models/replacement.model';
 import Staff from '../models/staff.model';
 import Service from '../models/service.model';
 import Alert from '../models/alert.model';
 import socketService from './socket.service';
+import notificationService from './notification.service';
 import AvailabilityService, {
   EXCLUDED_REPLACEMENT_STATUSES,
 } from './availability.service';
@@ -49,6 +51,119 @@ export function countActiveApplicants(applicants?: ApplicantLike[]): number {
   return applicants.filter(
     (a) => a.status === 'pending' || a.status === 'selected'
   ).length;
+}
+
+function getActiveApplicantIds(applicants?: ApplicantLike[]): string[] {
+  if (!Array.isArray(applicants)) return [];
+  return applicants
+    .filter((a) => a.status === 'pending' && a.staffId)
+    .map((a) => refToId(a.staffId))
+    .filter(Boolean);
+}
+
+function formatCalendarDateUtc(date: Date | string): string {
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return String(date);
+  return parsed.toLocaleDateString('es-CL', { timeZone: 'UTC' });
+}
+
+async function resolveServiceNameSafe(serviceId: string): Promise<string> {
+  try {
+    const srv = await Service.findById(serviceId).select('nombre').lean();
+    return srv?.nombre || 'Servicio Hospitalario';
+  } catch {
+    return 'Servicio Hospitalario';
+  }
+}
+
+async function notifyNewOfferToEligibleHonorarios(params: {
+  offerId: string;
+  serviceId: string;
+  positionId: string;
+  tipoTurno: string;
+  fechaInicio: Date | string;
+  fechaTermino: Date | string;
+}): Promise<void> {
+  const [serviceName, candidates] = await Promise.all([
+    resolveServiceNameSafe(params.serviceId),
+    Staff.find({
+      contractType: 'HONORARIO',
+      positionId: params.positionId,
+      isActive: true,
+      isDeleted: false,
+    })
+      .select('_id')
+      .lean(),
+  ]);
+
+  if (candidates.length === 0) return;
+
+  const startStr = formatCalendarDateUtc(params.fechaInicio);
+  const endStr = formatCalendarDateUtc(params.fechaTermino);
+  const payload = {
+    title: 'Nueva oferta de reemplazo',
+    body: `Disponible turno ${params.tipoTurno} en ${serviceName} (${startStr} al ${endStr}).`,
+    tag: `offer-new-${params.offerId}`,
+    data: {
+      url: '/portal/offers',
+      type: 'new_offer' as const,
+    },
+  };
+
+  const CHUNK_SIZE = 20;
+  for (let i = 0; i < candidates.length; i += CHUNK_SIZE) {
+    const chunk = candidates.slice(i, i + CHUNK_SIZE);
+    await Promise.allSettled(
+      chunk.map((candidate) =>
+        notificationService.sendWebPush(candidate._id.toString(), payload, {
+          serviceId: params.serviceId,
+        })
+      )
+    );
+  }
+}
+
+async function notifyOfferFinalizedToApplicants(params: {
+  offerId: string;
+  serviceId: string;
+  serviceName?: string;
+  tipoTurno: string;
+  applicantIds: string[];
+  reasonText: string;
+}): Promise<void> {
+  const uniqueIds = Array.from(new Set(params.applicantIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+
+  const serviceName =
+    params.serviceName || (await resolveServiceNameSafe(params.serviceId));
+  const nowIso = new Date().toISOString();
+  const body = `La convocatoria de turno ${params.tipoTurno} en ${serviceName} ${params.reasonText}.`;
+
+  await Promise.allSettled(
+    uniqueIds.map(async (applicantId) => {
+      socketService.emitPortalNotification(applicantId, {
+        id: `offer-finalized-${params.offerId}-${applicantId}`,
+        type: 'offer_finalized',
+        title: 'Convocatoria finalizada',
+        message: body,
+        date: nowIso,
+      });
+
+      await notificationService.sendWebPush(
+        applicantId,
+        {
+          title: 'Convocatoria finalizada',
+          body,
+          tag: `offer-finalized-${params.offerId}`,
+          data: {
+            url: '/portal/offers',
+            type: 'offer_finalized',
+          },
+        },
+        { serviceId: params.serviceId }
+      );
+    })
+  );
 }
 
 export class ReplacementOfferService {
@@ -187,6 +302,18 @@ export class ReplacementOfferService {
       positionId: offer.positionId.toString(),
       tipo_turno: offer.tipo_turno,
       expiresAt: offer.expiresAt,
+    });
+
+    void notifyNewOfferToEligibleHonorarios({
+      offerId: offerIdStr,
+      serviceId: offer.serviceId.toString(),
+      positionId: offer.positionId.toString(),
+      tipoTurno: offer.tipo_turno,
+      fechaInicio: offer.fecha_inicio,
+      fechaTermino: offer.fecha_termino,
+    }).catch((err: unknown) => {
+      logger.error(`[ReplacementOffer] Error enviando Web Push new_offer: ${err}`);
+      Sentry.captureException(err);
     });
 
     const plainOffer = typeof offer.toObject === 'function' ? offer.toObject() : offer;
@@ -610,6 +737,7 @@ export class ReplacementOfferService {
       fechaInicio: Date;
       fechaTermino: Date;
       winnerIdStr: string;
+      nonSelectedApplicantIds: string[];
       replacementId: mongoose.Types.ObjectId;
       idNegocio: string;
       withdrawnNotifications: Array<{ serviceId: string; offerId: string }>;
@@ -663,11 +791,15 @@ export class ReplacementOfferService {
           );
         }
 
+        const nonSelectedApplicantIds: string[] = [];
         updatedOffer.applicants.forEach((a) => {
           if (a.staffId?.toString() === targetStaffId) {
             a.status = 'selected';
           } else if (a.status === 'pending') {
             a.status = 'not_selected';
+            if (a.staffId) {
+              nonSelectedApplicantIds.push(a.staffId.toString());
+            }
           }
         });
 
@@ -793,6 +925,7 @@ export class ReplacementOfferService {
           fechaInicio: updatedOffer.fecha_inicio,
           fechaTermino: updatedOffer.fecha_termino,
           winnerIdStr: winnerStaff._id.toString(),
+          nonSelectedApplicantIds,
           replacementId: replacement._id as mongoose.Types.ObjectId,
           idNegocio: id_negocio,
           withdrawnNotifications,
@@ -813,6 +946,7 @@ export class ReplacementOfferService {
       fechaInicio: Date;
       fechaTermino: Date;
       winnerIdStr: string;
+      nonSelectedApplicantIds: string[];
       replacementId: mongoose.Types.ObjectId;
       idNegocio: string;
       withdrawnNotifications: Array<{ serviceId: string; offerId: string }>;
@@ -876,6 +1010,37 @@ export class ReplacementOfferService {
 
     socketService.emitTurnUpdate(resultData.winnerIdStr);
 
+    void notificationService
+      .notifyShiftAssigned(resultData.winnerIdStr, {
+        serviceName,
+        serviceId: resultData.serviceIdStr,
+        tipoTurno: resultData.tipoTurno,
+        fechaInicio: resultData.fechaInicio,
+        fechaTermino: resultData.fechaTermino,
+      })
+      .catch((err: unknown) => {
+        logger.error(
+          `[ReplacementOffer] Error enviando Web Push shift_assigned tras adjudicación: ${err}`
+        );
+        Sentry.captureException(err);
+      });
+
+    if (resultData.nonSelectedApplicantIds.length > 0) {
+      void notifyOfferFinalizedToApplicants({
+        offerId: resultData.offerIdStr,
+        serviceId: resultData.serviceIdStr,
+        serviceName,
+        tipoTurno: resultData.tipoTurno,
+        applicantIds: resultData.nonSelectedApplicantIds,
+        reasonText: 'fue adjudicada',
+      }).catch((err: unknown) => {
+        logger.error(
+          `[ReplacementOffer] Error notificando offer_finalized a postulantes no seleccionados: ${err}`
+        );
+        Sentry.captureException(err);
+      });
+    }
+
     for (const notification of resultData.withdrawnNotifications) {
       socketService.emitOfferWithdrawnConflict(notification.serviceId, {
         offerId: notification.offerId,
@@ -931,6 +1096,22 @@ export class ReplacementOfferService {
       status: 'cancelled',
     });
 
+    const cancelledActiveApplicants = getActiveApplicantIds(updatedOffer.applicants);
+    if (cancelledActiveApplicants.length > 0) {
+      void notifyOfferFinalizedToApplicants({
+        offerId: updatedOffer._id.toString(),
+        serviceId: refToId(updatedOffer.serviceId),
+        tipoTurno: updatedOffer.tipo_turno,
+        applicantIds: cancelledActiveApplicants,
+        reasonText: 'fue cancelada',
+      }).catch((err: unknown) => {
+        logger.error(
+          `[ReplacementOffer] Error notificando offer_finalized tras cancelación: ${err}`
+        );
+        Sentry.captureException(err);
+      });
+    }
+
     return {
       success: true,
       message: 'Convocatoria cancelada exitosamente',
@@ -957,6 +1138,21 @@ export class ReplacementOfferService {
       logger.info(
         `[ReplacementOffer] Convocatoria ${offerId} finalizada con ${activeApplicantsCount} postulante(s) activo(s).`
       );
+      const pendingApplicantIds = getActiveApplicantIds(offer.applicants);
+      if (pendingApplicantIds.length > 0) {
+        void notifyOfferFinalizedToApplicants({
+          offerId: offer._id.toString(),
+          serviceId: refToId(offer.serviceId),
+          tipoTurno: offer.tipo_turno,
+          applicantIds: pendingApplicantIds,
+          reasonText: 'ha finalizado',
+        }).catch((err: unknown) => {
+          logger.error(
+            `[ReplacementOffer] Error notificando offer_finalized tras expiración: ${err}`
+          );
+          Sentry.captureException(err);
+        });
+      }
       return;
     }
 

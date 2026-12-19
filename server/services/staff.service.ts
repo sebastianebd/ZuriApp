@@ -4,7 +4,7 @@ import Staff, { IStaff } from "../models/staff.model";
 import Role from "../models/role.model";
 import accountService, { OtlEmailPayload } from "./account.service";
 import auditService from "./audit.service";
-import { get, set, delPattern } from "../config/redis.config";
+import redis, { get, set, del, delPattern } from "../config/redis.config";
 import { AUDIT_ACTIONS, AUDIT_MODULES } from "../constants/audit.constants";
 import socketService from "./socket.service";
 import { buildAccentInsensitiveRegex } from "../utils/formatters";
@@ -388,10 +388,83 @@ async function getAllStaff(options: {
   return result;
 }
 
+const PORTAL_INVITE_COOLDOWN_SECONDS = 300;
+
+/**
+ * Envía invitación de acceso al Portal PWA (WhatsApp con link /portal/login sin JWT).
+ * Valida existencia, estado activo, teléfono, jerarquía de rol y cooldown en Redis.
+ */
+async function sendPortalInvite(
+  staffId: string,
+  reqRoleLevel: number,
+): Promise<void> {
+  const targetStaff = await Staff.findOne({ _id: staffId, isDeleted: false })
+    .populate("roleId", "level")
+    .lean();
+
+  if (!targetStaff) {
+    throw new AppError(404, "Funcionario no encontrado");
+  }
+
+  const targetRole = targetStaff.roleId as unknown as { level?: number } | null;
+  const targetLevel = targetRole?.level ?? 0;
+  if (reqRoleLevel <= targetLevel) {
+    throw new AppError(
+      403,
+      "No tienes permisos para enviar invitaciones a un usuario con jerarquía igual o superior a la tuya",
+    );
+  }
+
+  if (!targetStaff.isActive) {
+    throw new AppError(
+      400,
+      "No se puede enviar invitación a un funcionario inactivo",
+    );
+  }
+
+  if (!targetStaff.phone || !targetStaff.phone.trim()) {
+    throw new AppError(
+      400,
+      "El funcionario no tiene un número de teléfono registrado",
+    );
+  }
+
+  const cooldownKey = `portal:invite:cooldown:${staffId}`;
+  const acquired = await redis.set(
+    cooldownKey,
+    "1",
+    "EX",
+    PORTAL_INVITE_COOLDOWN_SECONDS,
+    "NX",
+  );
+
+  if (acquired !== "OK") {
+    throw new AppError(
+      429,
+      "Ya se envió una invitación recientemente. Espera unos minutos antes de reintentar.",
+    );
+  }
+
+  const { default: notificationService } = await import("./notification.service");
+  const sent = await notificationService.sendPortalMagicLink(staffId);
+  if (!sent) {
+    await del(cooldownKey).catch((err: unknown) => {
+      logger.warn(
+        `[StaffService] No se pudo limpiar cooldown ${cooldownKey}: ${err}`,
+      );
+    });
+    throw new AppError(
+      502,
+      "No se pudo enviar la invitación PWA en este momento",
+    );
+  }
+}
+
 export default {
   onboardStaff,
   updateStaff,
   deleteStaff,
   getStaffById,
   getAllStaff,
+  sendPortalInvite,
 };

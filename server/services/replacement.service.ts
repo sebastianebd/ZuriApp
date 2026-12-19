@@ -4,11 +4,76 @@ import Replacement, {
   EXCLUDED_REPLACEMENT_STATUSES,
 } from "../models/replacement.model";
 import mongoose from "mongoose";
+import * as Sentry from "@sentry/node";
 import { escapeRegex } from "../utils/regex";
 import { get, set, delPattern } from "../config/redis.config";
 import socketService from "../services/socket.service";
+import notificationService from "../services/notification.service";
 import logger from "../config/logger.config";
 import { dayjs, todayUtcDate } from "../utils/date.util";
+
+const formatShiftCalendarDateUtc = (date: Date | string | undefined): string => {
+  if (!date) return "";
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return String(date);
+  return parsed.toLocaleDateString("es-CL", { timeZone: "UTC" });
+};
+
+/**
+ * Notifica al funcionario entrante sobre modificaciones, finalización o anulación de su turno.
+ * Garantiza emisión in-app (turn:update + portal:notification) siempre y Web Push respetando shiftChanges.
+ * Privacidad PWA: jamás expone datos del saliente ni motivo.
+ */
+const notifyReplacementShiftChange = (
+  replacement: IReplacement | null,
+  action: "updated" | "finalized" | "annulled",
+): void => {
+  if (!replacement || !replacement.id_entrante) return;
+
+  const entranteId = replacement.id_entrante.toString();
+  const replacementId = replacement._id.toString();
+  const turnoLabel = replacement.tipo_turno || "asignado";
+  const startStr = formatShiftCalendarDateUtc(replacement.fecha_inicio);
+  const endStr = formatShiftCalendarDateUtc(replacement.fecha_termino);
+  const rangePart = startStr && endStr ? ` (${startStr} al ${endStr})` : "";
+
+  let title = "Cambio en tu turno asignado";
+  let body = `Se actualizó tu turno ${turnoLabel}${rangePart}. Revisa tu calendario.`;
+
+  if (action === "finalized") {
+    title = "Turno finalizado";
+    body = `Tu turno ${turnoLabel}${rangePart} ha sido finalizado. Revisa tu calendario.`;
+  } else if (action === "annulled") {
+    title = "Turno anulado";
+    body = `Tu turno ${turnoLabel}${rangePart} ha sido anulado.`;
+  }
+
+  socketService.emitTurnUpdate(entranteId);
+  socketService.emitPortalNotification(entranteId, {
+    id: `shift-${action}-${replacementId}-${Date.now()}`,
+    type: "shift_cancelled",
+    title,
+    message: body,
+    date: new Date().toISOString(),
+  });
+
+  void notificationService
+    .sendWebPush(entranteId, {
+      title,
+      body,
+      tag: `shift-${action}-${replacementId}`,
+      data: {
+        url: "/portal/shifts",
+        type: "shift_cancelled",
+      },
+    })
+    .catch((err: unknown) => {
+      logger.error(
+        `[ReplacementService] Error enviando Web Push shift_cancelled (${action}) a staff ${entranteId}: ${err}`,
+      );
+      Sentry.captureException(err);
+    });
+};
 
 // --- Helpers de Estado ---
 // Determinamos el estado inicial basado puramente en fecha vs ahora.
@@ -389,7 +454,7 @@ async function actualizar(id: string, data: Partial<IReplacement>) {
   }
 
   if (updatedReplacement && updatedReplacement.id_entrante) {
-    socketService.emitTurnUpdate(updatedReplacement.id_entrante.toString());
+    notifyReplacementShiftChange(updatedReplacement, "updated");
   }
 
   return updatedReplacement;
@@ -412,6 +477,9 @@ async function finalizarReemplazo(id: string, fechaTermino?: string) {
     await dashboardService.invalidateDashboardCache(finalized.servicio.toString());
   }
   socketService.emitHistoryUpdate("finalize", id);
+  if (finalized && finalized.id_entrante) {
+    notifyReplacementShiftChange(finalized, "finalized");
+  }
   return finalized;
 }
 
@@ -427,6 +495,9 @@ async function anularReemplazo(id: string) {
     await dashboardService.invalidateDashboardCache(annulled.servicio.toString());
   }
   socketService.emitHistoryUpdate("annul", id);
+  if (annulled && annulled.id_entrante) {
+    notifyReplacementShiftChange(annulled, "annulled");
+  }
   return annulled;
 }
 

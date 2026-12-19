@@ -8,6 +8,14 @@ export interface AuditUpdatePayload {
   description: string;
 }
 
+export interface PortalNotificationPayload {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  date: string;
+}
+
 /**
  * Servicio de Eventos en Tiempo Real (Socket.IO).
  * Abstrae la emisión de eventos hacia salas autorizadas para desacoplar
@@ -182,6 +190,21 @@ const emitOfferAwarded = (
   }
 };
 
+const emitPortalNotification = (
+  staffId: string,
+  payload: PortalNotificationPayload,
+): void => {
+  try {
+    const io = socketConfig.getIO();
+    io.to(`staff:${staffId}`).emit("portal:notification", payload);
+    logger.info(
+      `[SocketService] Emitido portal:notification (${payload.type}) para staff ${staffId}`,
+    );
+  } catch (e) {
+    logger.warn(`[SocketService] Fallo al emitir portal:notification: ${e}`);
+  }
+};
+
 const emitStaffUpdate = (
   action: "create" | "update" | "delete",
   staffId: string,
@@ -274,6 +297,7 @@ export default {
   emitOfferWithdrawnConflict,
   emitOfferCancelled,
   emitOfferAwarded,
+  emitPortalNotification,
   emitStaffUpdate,
   emitAuditUpdate,
   emitAccountSuspended,
