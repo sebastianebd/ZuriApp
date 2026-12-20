@@ -7,7 +7,7 @@ import { maskRut } from "../utils/mask.util";
 
 const getRefreshCookieOptions = () => ({
   httpOnly: true, // Prevención XSS: Cookie inaccesible desde JS del cliente
-  sameSite: (env.isDeployed ? "none" : "lax") as "none" | "lax", // 'none' requerido para Cross-Site en Railway Stage y Prod
+  sameSite: (env.isDeployed ? "none" : "lax") as "none" | "lax", // 'none' requerido para Cross-Site en Dokploy Stage y Prod
   secure: env.isDeployed, // Solo HTTPS en entornos desplegados
 });
 

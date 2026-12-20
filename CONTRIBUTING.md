@@ -19,14 +19,14 @@ Usamos un flujo estructurado para mover el código desde desarrollo hasta produc
 
 - **Objetivo**: Verificar cambios en un entorno similar a producción.
 - **Acción**: Crea un Pull Request (PR) desde tu rama feature hacia la rama **`stage`**.
-- **Despliegue**: Al fusionar (merge) en `stage` se despliega automáticamente al entorno **ZuriApp-Staging** en Railway.
+- **Despliegue**: Al fusionar (merge) en `stage` se despliega automáticamente al entorno **ZuriApp-Staging** en Dokploy (VPS).
 - **Verificación**: Prueba tus cambios en la URL de Staging.
 
 ### 3. Producción (En Vivo)
 
 - **Objetivo**: Liberar cambios detallados y verificados a los usuarios.
 - **Acción**: Crea un Pull Request desde `stage` hacia **`main`**.
-- **Despliegue**: Al fusionar en `main` se despliega automáticamente al entorno **ZuriApp-Production** en Railway.
+- **Despliegue**: Al fusionar en `main` se despliega automáticamente al entorno **ZuriApp-Production** en Dokploy (VPS).
 
 ## Controles de Calidad (CI)
 

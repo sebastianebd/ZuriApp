@@ -78,7 +78,7 @@ morgan.token("user", (req: Request) => {
 
 const app = express();
 
-// Trust Proxy: Requerido cuando se ejecuta detrás de un proxy inverso (como Nginx en Railway/AWS).
+// Trust Proxy: Requerido cuando se ejecuta detrás de un proxy inverso (Traefik/Nginx en Dokploy/VPS).
 // Asegura que req.ip refleje la IP real del cliente en lugar de la IP del proxy.
 app.set("trust proxy", 1);
 
