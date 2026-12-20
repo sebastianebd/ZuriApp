@@ -19,35 +19,55 @@ vi.mock('../../models/alert.model', () => ({
   },
 }));
 
-vi.mock('../../models/service.model', () => ({
-  default: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('../../models/service.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/service.model')>();
+  return {
+    ...actual,
+    default: {
+      find: vi.fn(),
+    },
+  };
+});
 
-vi.mock('../../models/turn-assignment.model', () => ({
-  TurnAssignmentModel: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('../../models/turn-assignment.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/turn-assignment.model')>();
+  return {
+    ...actual,
+    TurnAssignmentModel: {
+      find: vi.fn(),
+    },
+  };
+});
 
-vi.mock('../../models/replacement.model', () => ({
-  default: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('../../models/replacement.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/replacement.model')>();
+  return {
+    ...actual,
+    default: {
+      find: vi.fn(),
+    },
+  };
+});
 
-vi.mock('../../models/shift-exception.model', () => ({
-  ShiftExceptionModel: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('../../models/shift-exception.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/shift-exception.model')>();
+  return {
+    ...actual,
+    ShiftExceptionModel: {
+      find: vi.fn(),
+    },
+  };
+});
 
-vi.mock('../../models/turn-sigla.model', () => ({
-  TurnSigla: {
-    find: vi.fn(),
-  },
-}));
+vi.mock('../../models/turn-sigla.model', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../models/turn-sigla.model')>();
+  return {
+    ...actual,
+    TurnSigla: {
+      find: vi.fn(),
+    },
+  };
+});
 
 vi.mock('../../services/socket.service', () => ({
   default: {

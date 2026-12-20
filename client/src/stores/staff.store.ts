@@ -131,6 +131,17 @@ export const useStaffStore = defineStore('staff', {
         console.error('Error al obtener funcionario por ID:', error)
         throw error
       }
+    },
+
+    async sendPortalInvite(staffId: string): Promise<{ success: boolean; message: string }> {
+      const authStore = useAuthStore()
+      const apiPrivate: AxiosInstance = authStore.usePrivateApi()
+      try {
+        return await StaffService.sendPortalInvite(apiPrivate, staffId)
+      } catch (error) {
+        console.error('Error al enviar acceso PWA:', error)
+        throw error
+      }
     }
   }
 })
