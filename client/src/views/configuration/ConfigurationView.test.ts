@@ -83,17 +83,16 @@ describe('ConfigurationView (Épica 4: Configuración Unificada)', () => {
     mockCan.mockReturnValue(true)
   })
 
-  it('renders all 5 tab buttons when user has full permissions', async () => {
+  it('renders all 4 tab buttons when user has full permissions', async () => {
     const wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    const pills = wrapper.findAll('.tab-pill')
-    expect(pills.length).toBe(5)
+    const pills = wrapper.findAll('.segmented-btn')
+    expect(pills.length).toBe(4)
     expect(pills[0].text()).toContain('Servicios')
     expect(pills[1].text()).toContain('Tipos de Turno')
-    expect(pills[2].text()).toContain('Leyenda (Siglas)')
-    expect(pills[3].text()).toContain('Roles y Accesos')
-    expect(pills[4].text()).toContain('Cargos Físicos')
+    expect(pills[2].text()).toContain('Roles y Accesos')
+    expect(pills[3].text()).toContain('Cargos Físicos')
   })
 
   it('defaults to servicios tab and updates query when no tab param is provided', async () => {
@@ -122,7 +121,7 @@ describe('ConfigurationView (Épica 4: Configuración Unificada)', () => {
     const wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    const pills = wrapper.findAll('.tab-pill')
+    const pills = wrapper.findAll('.segmented-btn')
     // Click on "Tipos de Turno" (index 1)
     await pills[1].trigger('click')
 
@@ -134,18 +133,18 @@ describe('ConfigurationView (Épica 4: Configuración Unificada)', () => {
   })
 
   it('filters out unauthorized tabs according to Tab-Level RBAC', async () => {
-    // Only allow turn-type.view and turn-sigla.view
+    // Only allow turn-type.view and role.view
     mockCan.mockImplementation((perm: string) => {
-      return perm === 'turn-type.view' || perm === 'turn-sigla.view'
+      return perm === 'turn-type.view' || perm === 'role.view'
     })
 
     const wrapper = mount(ConfigurationView)
     await flushPromises()
 
-    const pills = wrapper.findAll('.tab-pill')
+    const pills = wrapper.findAll('.segmented-btn')
     expect(pills.length).toBe(2)
     expect(pills[0].text()).toContain('Tipos de Turno')
-    expect(pills[1].text()).toContain('Leyenda (Siglas)')
+    expect(pills[1].text()).toContain('Roles y Accesos')
   })
 
   it('falls back to first authorized tab if route.query.tab is unauthorized', async () => {

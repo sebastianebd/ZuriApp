@@ -113,6 +113,15 @@ describe('ReplacementModalCreate.vue - Causal de Ausencia (Pre-req 3.4)', () => 
     })
   })
 
+  const getFutureDate = (daysAhead: number): string => {
+    const d = new Date()
+    d.setDate(d.getDate() + daysAhead)
+    const y = d.getFullYear()
+    const m = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${y}-${m}-${day}`
+  }
+
   it('no permite habilitar el botón de crear si no se ha seleccionado un motivo', async () => {
     const wrapper = mount(ReplacementModalCreate, {
       props: {
@@ -122,8 +131,8 @@ describe('ReplacementModalCreate.vue - Causal de Ausencia (Pre-req 3.4)', () => 
           rut_entrante: '22.222.222-2',
           tipo_turno: 'Largo',
           servicio: 'srv-1',
-          fecha_inicio: '2026-10-01',
-          fecha_termino: '2026-10-05',
+          fecha_inicio: getFutureDate(5),
+          fecha_termino: getFutureDate(9),
           motivo: undefined
         }
       },
@@ -143,8 +152,8 @@ describe('ReplacementModalCreate.vue - Causal de Ausencia (Pre-req 3.4)', () => 
           rut_entrante: '22.222.222-2',
           tipo_turno: 'Largo',
           servicio: 'srv-1',
-          fecha_inicio: '2026-10-01',
-          fecha_termino: '2026-10-05',
+          fecha_inicio: getFutureDate(5),
+          fecha_termino: getFutureDate(9),
           motivo: 'OTRO',
           observaciones: ''
         }
@@ -177,8 +186,8 @@ describe('ReplacementModalCreate.vue - Causal de Ausencia (Pre-req 3.4)', () => 
           rut_entrante: '22.222.222-2',
           tipo_turno: 'Largo',
           servicio: 'srv-1',
-          fecha_inicio: '2026-10-01',
-          fecha_termino: '2026-10-05',
+          fecha_inicio: getFutureDate(5),
+          fecha_termino: getFutureDate(9),
           motivo: 'LICENCIA_MEDICA',
           observaciones: ''
         }
@@ -200,8 +209,8 @@ describe('ReplacementModalCreate.vue - Causal de Ausencia (Pre-req 3.4)', () => 
           rut_entrante: '22.222.222-2',
           tipo_turno: 'Largo',
           servicio: 'srv-1',
-          fecha_inicio: '2026-10-01',
-          fecha_termino: '2026-10-05',
+          fecha_inicio: getFutureDate(5),
+          fecha_termino: getFutureDate(9),
           motivo: 'FERIADO_LEGAL',
           observaciones: 'Feriado legal programado'
         }

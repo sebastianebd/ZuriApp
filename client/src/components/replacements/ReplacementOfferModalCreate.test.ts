@@ -172,12 +172,22 @@ describe('ReplacementOfferModalCreate.vue - TDD Suite', () => {
     expect(customInput.exists()).toBe(true)
   })
 
+  const getFutureDate = (daysAhead: number): string => {
+    const d = new Date()
+    d.setDate(d.getDate() + daysAhead)
+    const y = d.getFullYear()
+    const m = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${y}-${m}-${day}`
+  }
+
   it('debe exigir observaciones cuando el motivo seleccionado es OTRO', async () => {
     const wrapper = mount(ReplacementOfferModalCreate, {
       props: defaultProps,
       global: globalOptions
     })
 
+    const futureDate = getFutureDate(5)
     const vm = wrapper.vm as any
     vm.registroLocal.motivo = 'OTRO'
     vm.registroLocal.observaciones = ''
@@ -185,8 +195,8 @@ describe('ReplacementOfferModalCreate.vue - TDD Suite', () => {
     vm.registroLocal.rut_saliente = '11.111.111-1'
     vm.registroLocal.servicio = 'srv-1'
     vm.registroLocal.tipo_turno = 'Cuarto Turno'
-    vm.registroLocal.fecha_inicio = '2026-10-01'
-    vm.registroLocal.fecha_termino = '2026-10-01'
+    vm.registroLocal.fecha_inicio = futureDate
+    vm.registroLocal.fecha_termino = futureDate
 
     expect(vm.validationError).toBe("Las observaciones son obligatorias cuando el motivo es 'OTRO'")
     expect(vm.isFormComplete).toBe(false)
@@ -215,6 +225,7 @@ describe('ReplacementOfferModalCreate.vue - TDD Suite', () => {
       global: globalOptions
     })
 
+    const futureDate = getFutureDate(9)
     const vm = wrapper.vm as any
     vm.selectedSaliente = {
       _id: 'user-1',
@@ -228,8 +239,8 @@ describe('ReplacementOfferModalCreate.vue - TDD Suite', () => {
     vm.registroLocal.motivo = 'LICENCIA_MEDICA'
     vm.registroLocal.servicio = 'srv-1'
     vm.registroLocal.tipo_turno = 'Cuarto Turno'
-    vm.registroLocal.fecha_inicio = '2026-10-05'
-    vm.registroLocal.fecha_termino = '2026-10-05'
+    vm.registroLocal.fecha_inicio = futureDate
+    vm.registroLocal.fecha_termino = futureDate
     vm.registroLocal.observaciones = 'Cobertura turno noche'
 
     await vm.confirmarGuardar()

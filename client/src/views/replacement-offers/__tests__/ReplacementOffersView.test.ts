@@ -155,7 +155,7 @@ describe('ReplacementOffersView.vue - Tablón Operativo de Convocatorias (TDD RE
     expect(wrapper.text()).not.toContain('Marta Saliente')
   })
 
-  it('abre el modal de postulantes/scoring al pulsar el botón de candidatos', async () => {
+  it('abre el modal de postulantes/scoring al hacer clic en la fila de la convocatoria', async () => {
     const wrapper = mount(ReplacementOffersView, {
       global: {
         stubs: globalStubs,
@@ -164,14 +164,14 @@ describe('ReplacementOffersView.vue - Tablón Operativo de Convocatorias (TDD RE
 
     await flushPromises()
 
-    const candidateBtn = wrapper.findAll('button').find((b) => b.text().includes('2 Postulantes') || b.text().includes('Ver'))
-    expect(candidateBtn).toBeDefined()
-    await candidateBtn!.trigger('click')
+    const firstRow = wrapper.find('tbody tr.vanguard-row')
+    expect(firstRow.exists()).toBe(true)
+    await firstRow.trigger('click')
 
     expect(wrapper.findComponent({ name: 'ReplacementOfferApplicantsModal' }).exists()).toBe(true)
   })
 
-  it('actualiza el contador de postulantes en el botón de forma reactiva sin destruir la tabla ni mostrar spinners', async () => {
+  it('actualiza el contador de postulantes de forma reactiva sin destruir la tabla ni mostrar spinners', async () => {
     const wrapper = mount(ReplacementOffersView, {
       global: {
         stubs: globalStubs,
@@ -184,19 +184,20 @@ describe('ReplacementOffersView.vue - Tablón Operativo de Convocatorias (TDD RE
     expect(wrapper.find('table').exists()).toBe(true)
     expect(wrapper.find('.spinner-border').exists()).toBe(false)
 
-    // 2. Botón inicial muestra 2 Postulantes
-    let candidateBtn = wrapper.findAll('button').find((b) => b.text().includes('2 Postulantes'))
-    expect(candidateBtn).toBeDefined()
-    expect(candidateBtn?.classes()).toContain('btn-outline-primary')
+    // 2. Badge inicial muestra 2 Postulantes
+    let badge = wrapper.find('.applicant-pill-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('2 Postulantes')
+    expect(badge.find('i.bi-people-fill').exists()).toBe(true)
 
     // 3. Simula que llega un evento reactivo de postulación incrementando a 3
     mockOffers.value[0].applicantsCount = 3
     await wrapper.vm.$nextTick()
 
-    // 4. El botón debe reflejar "3 Postulantes" de inmediato
-    candidateBtn = wrapper.findAll('button').find((b) => b.text().includes('3 Postulantes'))
-    expect(candidateBtn).toBeDefined()
-    expect(candidateBtn?.classes()).toContain('btn-outline-primary')
+    // 4. El badge debe reflejar "3 Postulantes" de inmediato
+    badge = wrapper.find('.applicant-pill-badge')
+    expect(badge.text()).toContain('3 Postulantes')
+    expect(badge.find('i.bi-people-fill').exists()).toBe(true)
 
     // 5. La tabla NO se desmontó ni parpadeó con spinners
     expect(wrapper.find('table').exists()).toBe(true)
@@ -206,9 +207,9 @@ describe('ReplacementOffersView.vue - Tablón Operativo de Convocatorias (TDD RE
     mockOffers.value[0].applicantsCount = 0
     await wrapper.vm.$nextTick()
 
-    candidateBtn = wrapper.findAll('button').find((b) => b.text().includes('0 Postulantes'))
-    expect(candidateBtn).toBeDefined()
-    expect(candidateBtn?.classes()).toContain('btn-outline-warning')
+    badge = wrapper.find('.applicant-pill-badge')
+    expect(badge.text()).toContain('0 Postulantes')
+    expect(badge.find('i.bi-person-plus').exists()).toBe(true)
     expect(wrapper.find('table').exists()).toBe(true)
     expect(wrapper.find('.spinner-border').exists()).toBe(false)
   })

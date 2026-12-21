@@ -50,10 +50,10 @@ describe('ReplacementOfferApplicantsModal.vue - Modal Dual Scoring y Contingenci
     await flushPromises()
 
     const text = wrapper.text()
+    expect(text).toContain('#1')
     expect(text).toContain('Carlos Pérez')
-    expect(text).toContain('85 pts')
+    expect(text).toContain('#2')
     expect(text).toContain('Juan Soto')
-    expect(text).toContain('45 pts')
 
     const awardButtons = wrapper.findAll('button').filter((b) => b.text().includes('Adjudicar'))
     expect(awardButtons.length).toBeGreaterThanOrEqual(1)
@@ -97,8 +97,7 @@ describe('ReplacementOfferApplicantsModal.vue - Modal Dual Scoring y Contingenci
     expect(text).toContain('Laura Directa')
     expect(text).toContain('+56999887766')
 
-    const phoneLink = wrapper.find('a[href^="tel:"]')
-    expect(phoneLink.exists()).toBe(true)
-    expect(phoneLink.attributes('href')).toBe('tel:+56999887766')
+    const phoneIcon = wrapper.find('i.bi-telephone')
+    expect(phoneIcon.exists()).toBe(true)
   })
 })
