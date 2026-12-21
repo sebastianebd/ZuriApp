@@ -24,6 +24,7 @@ import {
 } from "./queues/replacement-offer.queue";
 import basicAuth from "express-basic-auth";
 import * as Sentry from "@sentry/node";
+import swaggerSpecs from "./config/swagger.config";
 
 // Crons y Workers: solo se registran fuera de env.isTest
 if (!env.isTest) {
@@ -107,13 +108,6 @@ app.use(cookieParser());
 
 if (!env.isProduction) {
   const swaggerUi = require("swagger-ui-express");
-  let swaggerMod: any;
-  try {
-    swaggerMod = require("./config/swagger.config");
-  } catch {
-    swaggerMod = require("./config/swagger.config.ts");
-  }
-  const swaggerSpecs = swaggerMod.default || swaggerMod;
   const swaggerAuthGuard = (req: Request, res: Response, next: NextFunction) => {
     if (env.isProduction) {
       return res.status(404).json({ error: "404 Not Found" });

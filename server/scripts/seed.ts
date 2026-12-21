@@ -118,7 +118,7 @@ async function seed() {
       positionId: adminPosition._id,
       contractType: "CONTRATA",
       isDeleted: false,
-      isActive: false,
+      isActive: true,
     };
 
     // 3. Verificar si existe
