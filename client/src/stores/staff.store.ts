@@ -119,6 +119,29 @@ export const useStaffStore = defineStore('staff', {
       } finally {
         this.isSearching = false
       }
+    },
+
+    async getStaffById(id: string) {
+      const authStore = useAuthStore()
+      const apiPrivate: AxiosInstance = authStore.usePrivateApi()
+      try {
+        const data = await StaffService.getStaffById(apiPrivate, id)
+        return data
+      } catch (error) {
+        console.error('Error al obtener funcionario por ID:', error)
+        throw error
+      }
+    },
+
+    async sendPortalInvite(staffId: string): Promise<{ success: boolean; message: string }> {
+      const authStore = useAuthStore()
+      const apiPrivate: AxiosInstance = authStore.usePrivateApi()
+      try {
+        return await StaffService.sendPortalInvite(apiPrivate, staffId)
+      } catch (error) {
+        console.error('Error al enviar acceso PWA:', error)
+        throw error
+      }
     }
   }
 })

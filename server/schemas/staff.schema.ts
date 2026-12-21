@@ -45,3 +45,34 @@ export const updateStaffSchema = z.object({
     id: z.string().regex(objectIdPattern, "ID de personal inválido"),
   }),
 });
+
+export const getAllStaffQuerySchema = z.object({
+  query: z.object({
+    page: z.preprocess(
+      (v) => (v === "" || v === undefined ? undefined : v),
+      z.coerce.number().int().min(1, "La página debe ser al menos 1").default(1),
+    ),
+    limit: z.preprocess(
+      (v) => (v === "" || v === undefined ? undefined : v),
+      z.coerce
+        .number()
+        .int()
+        .min(1, "El límite debe ser al menos 1")
+        .max(100, "El límite máximo es 100")
+        .default(10),
+    ),
+    search: z.string().trim().max(100, "Búsqueda demasiado larga").optional(),
+    rut: z.string().trim().max(20, "RUT inválido").optional(),
+    roleId: z
+      .string()
+      .regex(objectIdPattern, "ID de Rol inválido")
+      .optional()
+      .or(z.literal("")),
+    positionId: z
+      .string()
+      .regex(objectIdPattern, "ID de Cargo inválido")
+      .optional()
+      .or(z.literal("")),
+    isActive: z.enum(["true", "false"]).optional().or(z.literal("")),
+  }),
+});

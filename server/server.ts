@@ -1,14 +1,7 @@
 import "./config/instrument.config";
-import dotenv from "dotenv";
-import path from "path";
+import env from "./config/env.config";
+import allowedOrigins from "./config/allowedOrigins.config";
 import { setupEmailWorker } from "./queues/email.queue";
-
-// Cargar .env explícitamente desde la raíz para soportar la estructura de monorepo.
-// Esto garantiza variables de entorno consistentes sin importar desde dónde se invoca el script.
-dotenv.config({ path: path.resolve(__dirname, "../.env") });
-// Fallback: búsqueda estándar para conveniencia en desarrollo local si falta el .env raíz.
-dotenv.config();
-
 import mongoose from "mongoose";
 import connectDB from "./config/db.config";
 import app from "./app";
@@ -16,15 +9,9 @@ import http from "http";
 import socketIO from "./config/socket";
 import logger from "./config/logger.config";
 
-const PORT = process.env.PORT || 3500;
+const PORT = env.PORT;
 
 const server = http.createServer(app);
-
-const allowedOrigins = process.env.CLIENT_URL
-  ? process.env.CLIENT_URL.split(",").map((url) =>
-      url.trim().replace(/\/$/, ""),
-    )
-  : ["http://localhost:5173", "http://localhost:4173", "http://localhost:5174"];
 
 socketIO.init(server, allowedOrigins);
 

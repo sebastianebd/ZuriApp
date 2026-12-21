@@ -100,4 +100,115 @@ describe("Turn Assignment Service - Unit Tests (Overlap Logic)", () => {
     await expect(turnAssignmentService.createAssignment(payload, mockCurrentUser, 1))
       .rejects.toMatchObject({ status: 409 });
   });
+
+  describe("Remediación G-05 (TDD RED)", () => {
+    it("rechaza crear TurnAssignment para funcionario HONORARIO (400)", async () => {
+      const Staff = (await import("../../models/staff.model")).default;
+      (Staff.findById as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "507f1f77bcf86cd799439011",
+          contractType: "HONORARIO",
+          isDeleted: false,
+          roleId: { level: 0 },
+        }),
+      });
+
+      const payload = {
+        staffId: "507f1f77bcf86cd799439011",
+        turn_type: "Mañana",
+        start_date: "2024-01-01",
+        end_date: "2024-12-31",
+      };
+
+      await expect(
+        turnAssignmentService.createAssignment(payload, mockCurrentUser, 1),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it("rechaza crear TurnAssignment para funcionario con isDeleted: true (404/400)", async () => {
+      const Staff = (await import("../../models/staff.model")).default;
+      (Staff.findById as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "507f1f77bcf86cd799439011",
+          contractType: "CONTRATA",
+          isDeleted: true,
+          roleId: { level: 0 },
+        }),
+      });
+
+      const payload = {
+        staffId: "507f1f77bcf86cd799439011",
+        turn_type: "Mañana",
+        start_date: "2024-01-01",
+        end_date: "2024-12-31",
+      };
+
+      await expect(
+        turnAssignmentService.createAssignment(payload, mockCurrentUser, 1),
+      ).rejects.toThrow(AppError);
+    });
+
+    it("rechaza updateAssignment cambiando payload.staffId a funcionario con roleId.level >= userRoleLevel (403)", async () => {
+      const Staff = (await import("../../models/staff.model")).default;
+      (TurnAssignmentModel.findById as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "assign1",
+          staffId: { _id: "oldStaff", roleId: { level: 1 } },
+          service: "servOld",
+        }),
+      });
+      (Staff.findById as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "newStaff",
+          contractType: "PLANTA",
+          isDeleted: false,
+          roleId: { level: 5 },
+        }),
+      });
+
+      await expect(
+        turnAssignmentService.updateAssignment(
+          "assign1",
+          { staffId: "newStaff" },
+          5,
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+    });
+
+    it("invalida caché Dashboard tanto del servicio anterior como del nuevo al reasignar service", async () => {
+      const dashboardService = (await import("../../services/dashboard.service")).default;
+      const invalidateSpy = vi
+        .spyOn(dashboardService, "invalidateDashboardCache")
+        .mockResolvedValue(undefined);
+
+      (TurnAssignmentModel.findById as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "assign1",
+          staffId: { _id: "staff1", roleId: { level: 1 } },
+          service: "servOld",
+          start_date: new Date("2024-01-01"),
+          end_date: new Date("2024-01-31"),
+        }),
+      });
+      (TurnAssignmentModel.findOne as any).mockResolvedValueOnce(null);
+      (TurnAssignmentModel.findByIdAndUpdate as any).mockReturnValueOnce({
+        populate: vi.fn().mockResolvedValue({
+          _id: "assign1",
+          staffId: { _id: "staff1" },
+          service: "servNew",
+          start_date: new Date("2024-01-01"),
+        }),
+      });
+
+      await turnAssignmentService.updateAssignment(
+        "assign1",
+        { service: "servNew" },
+        10,
+      );
+
+      expect(invalidateSpy).toHaveBeenCalledWith("servOld");
+      expect(invalidateSpy).toHaveBeenCalledWith("servNew");
+      invalidateSpy.mockRestore();
+    });
+  });
 });

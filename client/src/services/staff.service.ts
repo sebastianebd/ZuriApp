@@ -55,3 +55,24 @@ export const getAllStaff = async (
     throw errorHandler(error)
   }
 }
+
+export const getStaffById = async (apiPrivate: ReturnType<typeof useApiPrivate>, id: string) => {
+  try {
+    const { data } = await apiPrivate.get(`/staff/${id}`)
+    return data
+  } catch (error) {
+    throw errorHandler(error)
+  }
+}
+
+export const sendPortalInvite = async (
+  apiPrivate: ReturnType<typeof useApiPrivate>,
+  staffId: string
+): Promise<{ success: boolean; message: string }> => {
+  try {
+    const { data } = await apiPrivate.post(`/staff/${staffId}/send-portal-invite`)
+    return data
+  } catch (error) {
+    throw errorHandler(error)
+  }
+}

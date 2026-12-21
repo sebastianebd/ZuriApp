@@ -221,6 +221,112 @@ describe('Integration - AC-2: Onboarding Workflow', () => {
       const staffInDb = await Staff.findOne({ rut: payload.rut });
       expect(staffInDb).toBeNull();
     });
+
+    it('persists Staff and Account when emailQueue.add fails post-commit and never calls abortTransaction post-commit', async () => {
+      const callOrder: string[] = [];
+      let abortCalledCount = 0;
+
+      const originalStartSession = mongoose.startSession.bind(mongoose);
+      const startSessionSpy = vi.spyOn(mongoose, 'startSession').mockImplementationOnce(async (...args: any[]) => {
+        const realSession = await originalStartSession(...args);
+        const origCommit = realSession.commitTransaction.bind(realSession);
+        const origAbort = realSession.abortTransaction.bind(realSession);
+        realSession.commitTransaction = vi.fn(async () => {
+          const result = await origCommit();
+          callOrder.push('commitTransaction');
+          return result;
+        }) as any;
+        realSession.abortTransaction = vi.fn(async () => {
+          abortCalledCount += 1;
+          return origAbort();
+        }) as any;
+        return realSession;
+      });
+
+      vi.mocked(emailQueue.add).mockImplementationOnce(async () => {
+        callOrder.push('emailQueue.add');
+        throw new Error('Redis connection lost');
+      });
+
+      const payload = {
+        rut: '77771111-1',
+        firstName: 'PostCommit',
+        lastName: 'Resilient',
+        email: 'resilient@example.com',
+        roleId: roleWithAccess._id,
+        positionId: position._id,
+        contractType: 'CONTRATA',
+        birthDate: new Date('1990-01-01'),
+        address: 'Test',
+        phone: '12345678',
+        city: 'City',
+      };
+
+      const res = await request(app).post('/api/staff').send(payload);
+      startSessionSpy.mockRestore();
+
+      expect(res.status).toBe(201);
+      expect(callOrder).toEqual(['commitTransaction', 'emailQueue.add']);
+      expect(abortCalledCount).toBe(0);
+
+      const staffInDb = await Staff.findOne({ rut: payload.rut });
+      expect(staffInDb).toBeTruthy();
+
+      const accountInDb = await Account.findOne({ staffId: staffInDb?._id });
+      expect(accountInDb).toBeTruthy();
+    });
+  });
+
+  describe('GET /api/staff & Account Routes Validation / Sanitization', () => {
+    it('rejects NoSQL operators in GET /api/staff query with 400', async () => {
+      const res = await request(app).get('/api/staff?roleId[$ne]=null');
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.message).toBe('Error de validación');
+      expect(Array.isArray(res.body.errors)).toBe(true);
+    });
+
+    it('rejects invalid staffId on GET /api/accounts/:staffId/status with 400', async () => {
+      const res = await request(app).get('/api/accounts/invalid-id/status');
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        success: false,
+        message: "Parámetro 'staffId' no es un ID válido",
+      });
+    });
+
+    it('does not leak password hash on PATCH /api/accounts/:staffId/toggle-status', async () => {
+      const staff = await Staff.create({
+        rut: '88882222-2',
+        firstName: 'Secret',
+        lastName: 'Holder',
+        email: 'secret@example.com',
+        roleId: roleWithAccess._id,
+        positionId: position._id,
+        contractType: 'CONTRATA',
+        birthDate: new Date('1990-01-01'),
+        address: 'Test',
+        phone: '12345678',
+        city: 'City',
+      });
+
+      await Account.create({
+        staffId: staff._id,
+        rut: staff.rut,
+        isActive: true,
+        password: '$2b$10$supersecrethashedpasswordvalue',
+      });
+
+      const res = await request(app)
+        .patch(`/api/accounts/${staff._id}/toggle-status`)
+        .send({ isActive: false });
+
+      expect(res.status).toBe(200);
+      expect(res.body.isActive).toBe(false);
+      expect(res.body).not.toHaveProperty('password');
+    });
   });
 
   describe('PUT /api/staff/:id - Update Workflow (Promotions & Demotions)', () => {

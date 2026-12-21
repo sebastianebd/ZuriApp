@@ -39,8 +39,8 @@ if (import.meta.env.PROD) {
     dsn: import.meta.env.VITE_SENTRY_DSN,
     tunnel: '/api/sentry/tunnel', // Proxy a través de nuestro backend para evitar AdBlockers
     integrations: [Sentry.browserTracingIntegration({ router }), Sentry.replayIntegration()],
-    // Environment (development, production)
-    environment: import.meta.env.MODE,
+    // Environment (staging, production)
+    environment: import.meta.env.VITE_APP_ENV || import.meta.env.MODE,
     // Tracing
     tracesSampleRate: 1.0, //  Capture 100% of the transactions
     // Session Replay

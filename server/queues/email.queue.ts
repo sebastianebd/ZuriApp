@@ -21,34 +21,57 @@ export const emailQueue = new Queue(QUEUE_NAME, {
   },
 });
 
+// Helper para sanitizar tokens y enlaces sensibles en job.data
+export const sanitizeJobData = async (job: Job) => {
+  const sanitizedData = {
+    ...job.data,
+    ...(job.data?.context ? { context: { ...job.data.context } } : {}),
+  };
+  if (sanitizedData.resetLink) sanitizedData.resetLink = "[REDACTED]";
+  if (sanitizedData.context?.token) {
+    sanitizedData.context.token = "[REDACTED]";
+  }
+  if (sanitizedData.context?.resetLink) {
+    sanitizedData.context.resetLink = "[REDACTED]";
+  }
+
+  await job.updateData(sanitizedData);
+};
+
+// Procesador de trabajos de email (exportado para testabilidad unitaria de reintentos)
+export const processEmailJob = async (job: Job) => {
+  logger.info(`[EmailWorker] Procesando trabajo ${job.id}: ${job.name}`);
+  const { to, nombre, rut, resetLink, isReset, template, context, subject } = job.data;
+
+  try {
+    // Delegación al servicio de negocio
+    if (template && context) {
+      // Nuevo formato dinámico
+      await emailService.sendTemplatedEmail(to, subject || "ZuriApp Notification", template, context);
+    } else {
+      // Formato legado retrocompatible
+      await emailService.sendWelcomeEmail(to, nombre, rut, resetLink, isReset);
+    }
+
+    await sanitizeJobData(job);
+    logger.info(`[EmailWorker] Trabajo ${job.id} completado exitosamente`);
+  } catch (err) {
+    // Solo redactar si ya se agotaron todos los reintentos configurados,
+    // preservando el resetLink/token real para los reintentos intermedios de BullMQ.
+    const maxAttempts = job.opts?.attempts ?? 1;
+    if (job.attemptsMade + 1 >= maxAttempts) {
+      await sanitizeJobData(job);
+    }
+    throw err;
+  }
+};
+
 // 2. Definición del Worker (Consumer)
 // Proceso en segundo plano que desacopla el envío de correos del ciclo de request/response HTTP principal.
 export const setupEmailWorker = () => {
   const worker = new Worker(
     QUEUE_NAME,
-    async (job: Job) => {
-      logger.info(`[EmailWorker] Procesando trabajo ${job.id}: ${job.name}`);
-      const { to, nombre, rut, resetLink, isReset, template, context, subject } = job.data;
-
-      // Delegación al servicio de negocio
-      if (template && context) {
-        // Nuevo formato dinámico
-        await emailService.sendTemplatedEmail(to, subject || 'ZuriApp Notification', template, context);
-      } else {
-        // Formato legado retrocompatible
-        await emailService.sendWelcomeEmail(to, nombre, rut, resetLink, isReset);
-      }
-
-      // Seguridad en Logs: no loguear el link (contiene el token)
-      const sanitizedData = { ...job.data };
-      if (sanitizedData.resetLink) sanitizedData.resetLink = "[REDACTED]";
-      if (sanitizedData.context && sanitizedData.context.token) sanitizedData.context.token = "[REDACTED]";
-      if (sanitizedData.context && sanitizedData.context.resetLink) sanitizedData.context.resetLink = "[REDACTED]";
-
-      await job.updateData(sanitizedData);
-
-      logger.info(`[EmailWorker] Trabajo ${job.id} completado exitosamente`);
-    },
+    processEmailJob,
     {
       connection: bullmqConnection,
     },

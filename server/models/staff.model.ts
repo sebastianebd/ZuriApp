@@ -1,5 +1,14 @@
 import mongoose, { Document, Schema } from "mongoose";
 
+export interface IPushSubscription {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  createdAt: Date;
+}
+
 export interface IStaff extends Document {
   rut: string;
   firstName: string;
@@ -13,6 +22,18 @@ export interface IStaff extends Document {
   isActive: boolean;
   roleId: mongoose.Types.ObjectId;
   positionId: mongoose.Types.ObjectId;
+  notificationPreferences?: {
+    shiftReminders: boolean;
+    shiftChanges: boolean;
+    openCallsEnabled: boolean;
+    preferredServices: mongoose.Types.ObjectId[];
+    quietHours: {
+      enabled: boolean;
+      start: string;
+      end: string;
+    };
+  };
+  pushSubscriptions?: IPushSubscription[];
   isDeleted: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -58,6 +79,32 @@ const StaffSchema: Schema = new Schema(
       ref: "Position",
       required: true,
     },
+    notificationPreferences: {
+      shiftReminders: { type: Boolean, default: true },
+      shiftChanges: { type: Boolean, default: true },
+      openCallsEnabled: { type: Boolean, default: true },
+      preferredServices: [{ type: Schema.Types.ObjectId, ref: "Service" }],
+      quietHours: {
+        enabled: { type: Boolean, default: true },
+        start: { type: String, default: "22:00" },
+        end: { type: String, default: "07:00" },
+      },
+    },
+    pushSubscriptions: {
+      type: [
+        {
+          _id: false,
+          endpoint: { type: String, required: true, trim: true },
+          keys: {
+            p256dh: { type: String, required: true },
+            auth: { type: String, required: true },
+          },
+          createdAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+      select: false,
+    },
     isDeleted: {
       type: Boolean,
       default: false,
@@ -74,6 +121,7 @@ export const STAFF_AUDIT_FIELDS = [
   "lastName",
   "email",
   "phone",
+  "contractType",
   "isActive",
   "roleId",
   "positionId",

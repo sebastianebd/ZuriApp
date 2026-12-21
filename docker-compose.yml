@@ -32,38 +32,22 @@ services:
     networks:
       - app-network
 
-  minio:
-    image: minio/minio
-    container_name: zuri_minio
+  rustfs:
+    image: rustfs/rustfs:latest
+    container_name: zuri_rustfs
+    user: "0:0"
     ports:
       - "9000:9000"
       - "9001:9001"
     environment:
-      - MINIO_ROOT_USER=${AWS_ACCESS_KEY_ID:-tu_access_key}
-      - MINIO_ROOT_PASSWORD=${AWS_SECRET_ACCESS_KEY:-tu_secret_key}
-    command: server /data --console-address ":9001"
+      - RUSTFS_VOLUMES=/data
+      - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
+      - RUSTFS_CONSOLE_ENABLE=true
+      - RUSTFS_ACCESS_KEY=${AWS_ACCESS_KEY_ID:-rustfsadmin}
+      - RUSTFS_SECRET_KEY=${AWS_SECRET_ACCESS_KEY:-rustfsadmin}
     volumes:
-      - minio-data:/data
-    networks:
-      - app-network
-
-  minio-init:
-    image: minio/mc
-    container_name: zuri_minio_init
-    depends_on:
-      - minio
-    entrypoint: >
-      /bin/sh -c "
-      sleep 5;
-      /usr/bin/mc alias set myminio http://minio:9000 $${AWS_ACCESS_KEY_ID:-tu_access_key} $${AWS_SECRET_ACCESS_KEY:-tu_secret_key};
-      /usr/bin/mc mb myminio/$${AWS_S3_BUCKET_NAME:-zuriapp-reportes-cartolas-prod} || true;
-      /usr/bin/mc anonymous set public myminio/$${AWS_S3_BUCKET_NAME:-zuriapp-reportes-cartolas-prod};
-      exit 0;
-      "
-    environment:
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-tu_access_key}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-tu_secret_key}
-      - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME:-zuriapp-reportes-cartolas-prod}
+      - rustfs-data:/data
     networks:
       - app-network
 
@@ -76,31 +60,22 @@ services:
       - /app/node_modules
     ports:
       - "3500:3500"
+    env_file:
+      - .env
     environment:
       - NODE_ENV=${NODE_ENV:-development}
+      - APP_ENV=${APP_ENV:-local}
       - PORT=3500
-      - DATABASE_URI=${DATABASE_URI}
-      - ACCESS_TOKEN_SECRET=${ACCESS_TOKEN_SECRET}
-      - REFRESH_TOKEN_SECRET=${REFRESH_TOKEN_SECRET}
-      - CLIENT_URL=${CLIENT_URL}
-      - SENTRY_DSN=${SENTRY_DSN}
+      - DATABASE_URI=${DATABASE_URI:-mongodb://mongo:27017/zuri_db}
       - REDIS_URL=redis://redis:6379
-      - RESEND_API_KEY=${RESEND_API_KEY}
-      - WHATSAPP_VERSION=${WHATSAPP_VERSION}
-      - WHATSAPP_PHONE_ID=${WHATSAPP_PHONE_ID}
-      - WHATSAPP_TOKEN=${WHATSAPP_TOKEN}
-      - API_URL=${API_URL}
-      - AWS_REGION=${AWS_REGION}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_S3_BUCKET_NAME=${AWS_S3_BUCKET_NAME}
-      - AWS_ENDPOINT=${AWS_ENDPOINT}
+      - AWS_ENDPOINT=${AWS_ENDPOINT:-http://rustfs:9000}
       - PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
       - PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
     command: sh -c "apk add --no-cache chromium nss freetype harfbuzz ca-certificates ttf-freefont && npm install && npm run dev"
     depends_on:
       - mongo
       - redis
+      - rustfs
     networks:
       - app-network
 
@@ -115,7 +90,7 @@ services:
       - "5173:5173"
     environment:
       - VITE_PROXY_TARGET=http://server:3500
-      - VITE_SENTRY_DSN=${VITE_SENTRY_DSN}
+      - VITE_SENTRY_DSN=${VITE_SENTRY_DSN:-}
     command: sh -c "npm install --legacy-peer-deps && npm run dev -- --host"
     depends_on:
       - server
@@ -124,7 +99,7 @@ services:
 
 volumes:
   mongo-data:
-  minio-data:
+  rustfs-data:
 
 networks:
   app-network:

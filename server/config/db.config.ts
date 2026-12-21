@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import env from "./env.config";
 import logger from "./logger.config";
 
 // Gestión de Conexión a Base de Datos
@@ -9,7 +10,7 @@ const connectDB = async (): Promise<void> => {
   try {
     // La conexión es asíncrona pero bloqueante para el inicio del servidor
     // (ver server.ts: 'once("open")').
-    await mongoose.connect(process.env.DATABASE_URI as string);
+    await mongoose.connect(env.DATABASE_URI);
     logger.info("✅ Conectado a MongoDB");
   } catch (error) {
     // Fallo Crítico

@@ -3,6 +3,12 @@ import * as ReportController from "../../controllers/report.controller";
 import authMiddleware, {
   requirePermission,
 } from "../../middleware/authentication.middleware";
+import { validateSchema } from "../../middleware/validate.middleware";
+import {
+  monthlySummaryQuerySchema,
+  serviceReportQuerySchema,
+  individualExcelQuerySchema,
+} from "../../schemas/report.schema";
 
 const router = Router();
 router.use(authMiddleware);
@@ -11,6 +17,7 @@ router.use(authMiddleware);
 router.get(
   "/summary",
   requirePermission("shifts.view"),
+  validateSchema(monthlySummaryQuerySchema),
   ReportController.getMonthlySummary,
 );
 
@@ -18,6 +25,7 @@ router.get(
 router.get(
   "/export/excel",
   requirePermission("shifts.view"),
+  validateSchema(serviceReportQuerySchema),
   ReportController.exportExcelByService,
 );
 
@@ -25,6 +33,7 @@ router.get(
 router.get(
   "/export/excel/individual",
   requirePermission("shifts.view"),
+  validateSchema(individualExcelQuerySchema),
   ReportController.exportIndividualExcel,
 );
 
@@ -32,6 +41,7 @@ router.get(
 router.get(
   "/service/pdf",
   requirePermission("shifts.view"),
+  validateSchema(serviceReportQuerySchema),
   ReportController.getServicePDFUrl,
 );
 

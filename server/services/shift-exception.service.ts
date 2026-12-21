@@ -4,6 +4,17 @@ import ReplacementModel from "../models/replacement.model";
 import auditService from "../services/audit.service";
 import socketService from "../services/socket.service";
 import { AppError } from "../errors/app-error";
+import logger from "../config/logger.config";
+import { AUDIT_ACTIONS, AUDIT_MODULES } from "../constants/audit.constants";
+
+function extractStaffId(ref: unknown): string {
+  if (!ref) return "";
+  if (typeof ref === "object" && ref !== null && "_id" in ref) {
+    const id = (ref as { _id?: { toString(): string } })._id;
+    return id ? id.toString() : "";
+  }
+  return String(ref);
+}
 
 /**
  * Servicio para gestionar Excepciones de Turno (Polymorphic: Asignaciones o Reemplazos).
@@ -37,6 +48,8 @@ async function createException(payload: any, currentUser: any) {
     throw new AppError(404, "Assignment not found in TurnAssignment or Replacement");
   }
 
+  const authorId = created_by || currentUser?._id;
+
   const exception = await ShiftExceptionModel.findOneAndUpdate(
     { assignment_id, date: new Date(date) },
     {
@@ -44,16 +57,24 @@ async function createException(payload: any, currentUser: any) {
       original_type,
       override_type,
       reason,
-      created_by,
+      created_by: authorId,
       created_at: new Date(),
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   ).populate({ path: "assignment_id" });
 
+  await exception.populate("created_by", "firstName lastName");
+
   if (exception.assignment_model === "TurnAssignment") {
     await exception.populate({
       path: "assignment_id.staffId",
-      select: "firstName lastName",
+      select: "firstName lastName roleId positionId",
+      model: "Staff",
+    });
+  } else if (exception.assignment_model === "Replacement") {
+    await exception.populate({
+      path: "assignment_id.id_entrante",
+      select: "firstName lastName roleId positionId",
       model: "Staff",
     });
   }
@@ -75,11 +96,12 @@ async function createException(payload: any, currentUser: any) {
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
+      timeZone: "UTC",
     });
 
     await auditService.logAction(
-      "MODIFICAR",
-      "Excepciones de Turno",
+      AUDIT_ACTIONS.MODIFICAR,
+      AUDIT_MODULES.EXCEPCIONES_TURNO,
       currentUser,
       `Se modificó el turno de ${targetName} (Cambios: turno: ${original_type} -> ${override_type} para el día ${formattedDate})`,
       {
@@ -100,15 +122,33 @@ async function createException(payload: any, currentUser: any) {
     const assignment: any = exception.assignment_id;
 
     if (exception.assignment_model === "TurnAssignment" && assignment.staffId) {
-      targetId = assignment.staffId._id
-        ? assignment.staffId._id.toString()
-        : assignment.staffId.toString();
+      targetId = extractStaffId(assignment.staffId);
     } else if (exception.assignment_model === "Replacement" && assignment.id_entrante) {
-      targetId = assignment.id_entrante.toString();
+      targetId = extractStaffId(assignment.id_entrante);
     }
 
     if (targetId) {
       socketService.emitTurnUpdate(targetId);
+    }
+  }
+
+  const relatedService =
+    (turnAssignment as any)?.service || (replacement as any)?.servicio;
+  if (relatedService) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    await dashboardService.invalidateDashboardCache(relatedService.toString());
+    let targetStaffId = "";
+    const assignmentObj: any = exception.assignment_id;
+    if (exception.assignment_model === "TurnAssignment" && assignmentObj?.staffId) {
+      targetStaffId = extractStaffId(assignmentObj.staffId);
+    } else if (exception.assignment_model === "Replacement" && assignmentObj?.id_entrante) {
+      targetStaffId = extractStaffId(assignmentObj.id_entrante);
+    }
+    if (targetStaffId) {
+      const alertService = (await import("./alert.service")).default;
+      alertService
+        .evaluateForStaff(targetStaffId, relatedService.toString(), new Date(date))
+        .catch((err) => logger.error("Error evaluating alerts:", err));
     }
   }
 
@@ -133,7 +173,8 @@ async function getExceptions(filters: any) {
   const exceptions = await ShiftExceptionModel.find(query)
     .populate("created_by", "firstName lastName")
     .populate({ path: "assignment_id" })
-    .sort({ date: 1 });
+    .sort({ date: 1 })
+    .lean();
 
   const turnAssignmentExceptions = exceptions.filter(
     (e) => e.assignment_model === "TurnAssignment"
@@ -182,8 +223,9 @@ async function deleteException(id: string, currentUser: any) {
 
   if (exception.assignment_model === "TurnAssignment") {
     await exception.populate({
-      path: "assignment_id.user_id",
+      path: "assignment_id.staffId",
       select: "firstName lastName",
+      model: "Staff",
     });
   }
 
@@ -194,7 +236,7 @@ async function deleteException(id: string, currentUser: any) {
     if (exception.assignment_model === "Replacement") {
       targetName = `${assignment.nombre_entrante} ${assignment.apellido_entrante}`;
     } else {
-      const u = assignment.user_id;
+      const u = assignment?.staffId;
       if (u) targetName = `${u.firstName} ${u.lastName}`;
     }
 
@@ -202,11 +244,12 @@ async function deleteException(id: string, currentUser: any) {
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
+      timeZone: "UTC",
     });
 
     await auditService.logAction(
-      "MODIFICAR",
-      "Excepciones de Turno",
+      AUDIT_ACTIONS.MODIFICAR,
+      AUDIT_MODULES.EXCEPCIONES_TURNO,
       currentUser,
       `Se modificó el turno de ${targetName} (Cambios: turno: ${exception.override_type} -> ${exception.original_type} para el día ${formattedDate})`,
       {
@@ -222,6 +265,42 @@ async function deleteException(id: string, currentUser: any) {
   }
 
   await ShiftExceptionModel.findByIdAndDelete(id);
+
+  const relatedService =
+    (exception.assignment_id as any)?.service ||
+    (exception.assignment_id as any)?.servicio;
+  if (relatedService) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    await dashboardService.invalidateDashboardCache(relatedService.toString());
+
+    let targetStaffId = "";
+    const assignmentObj: any = exception.assignment_id;
+    if (
+      exception.assignment_model === "TurnAssignment" &&
+      assignmentObj?.staffId
+    ) {
+      const staff = assignmentObj.staffId;
+      targetStaffId = staff._id ? staff._id.toString() : staff.toString();
+    } else if (
+      exception.assignment_model === "Replacement" &&
+      assignmentObj?.id_entrante
+    ) {
+      targetStaffId = assignmentObj.id_entrante.toString();
+    }
+
+    if (targetStaffId) {
+      const alertService = (await import("./alert.service")).default;
+      alertService
+        .evaluateForStaff(
+          targetStaffId,
+          relatedService.toString(),
+          new Date(exception.date),
+        )
+        .catch((err) =>
+          logger.error("Error evaluating alerts on deleteException:", err),
+        );
+    }
+  }
 }
 
 export default {

@@ -4,6 +4,7 @@ import authMiddleware from "../../middleware/authentication.middleware";
 import { authLimiter } from "../../config/limiter.config";
 import { validateSchema } from "../../middleware/validate.middleware";
 import { loginSchema, changePasswordSchema, resetPasswordSchema } from "../../schemas/auth.schema";
+import { verifyCsrfOrigin } from "../../middleware/csrf-origin.middleware";
 
 const router = express.Router();
 
@@ -104,7 +105,7 @@ router.post(
  *       403:
  *         description: Token inválido
  */
-router.post("/refresh", authController.refresh);
+router.post("/refresh", verifyCsrfOrigin, authController.refresh);
 
 /**
  * @swagger
@@ -193,7 +194,7 @@ router.post(
  *       204:
  *         description: Logout exitoso (Cookie eliminada)
  */
-router.post("/logout", authController.logout);
+router.post("/logout", verifyCsrfOrigin, authController.logout);
 
 /**
  * @swagger

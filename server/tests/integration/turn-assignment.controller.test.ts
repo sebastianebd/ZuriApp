@@ -40,6 +40,7 @@ vi.mock("../../models/staff.model", async (importOriginal) => {
 // Mock de la validación de período cerrado para evitar consultas a BD
 vi.mock("../../middleware/period-lock.middleware", () => ({
   checkPeriodLock: vi.fn().mockResolvedValue(true),
+  checkPeriodLockRange: vi.fn().mockResolvedValue(true),
 }));
 
 describe("Turn Assignment Controller - Integration", () => {
@@ -96,6 +97,7 @@ describe("Turn Assignment Controller - Integration", () => {
         staffId: "user123",
         turn_type: "INVALID",
         start_date: "2024-01-01T00:00:00.000Z",
+        end_date: "2024-12-31T23:59:59.999Z",
         service: "UCI",
       });
 
@@ -144,7 +146,8 @@ describe("Turn Assignment Controller - Integration", () => {
 
       const mockQuery = {
         populate: vi.fn().mockReturnThis(),
-        sort: vi.fn().mockResolvedValue(mockAssignments),
+        sort: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue(mockAssignments),
       };
 
       (TurnAssignmentModel.find as any).mockReturnValue(mockQuery);
@@ -155,15 +158,32 @@ describe("Turn Assignment Controller - Integration", () => {
       expect(response.body).toEqual(mockAssignments);
     });
 
-    it("debería filtrar asignaciones por user_id", async () => {
+    it("debería filtrar asignaciones por staffId", async () => {
       const mockQuery = {
         populate: vi.fn().mockReturnThis(),
-        sort: vi.fn().mockResolvedValue([]),
+        sort: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
       };
 
       (TurnAssignmentModel.find as any).mockReturnValue(mockQuery);
 
       await request(app).get("/api/assignments?staffId=user123");
+
+      expect(TurnAssignmentModel.find).toHaveBeenCalledWith({
+        staffId: "user123",
+      });
+    });
+
+    it("debería filtrar asignaciones por user_id (compatibilidad con cliente)", async () => {
+      const mockQuery = {
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
+      };
+
+      (TurnAssignmentModel.find as any).mockReturnValue(mockQuery);
+
+      await request(app).get("/api/assignments?user_id=user123");
 
       expect(TurnAssignmentModel.find).toHaveBeenCalledWith({
         staffId: "user123",
@@ -218,6 +238,7 @@ describe("Turn Assignment Controller - Integration", () => {
       (TurnAssignmentModel.findById as any).mockReturnValue({
         populate: vi.fn().mockResolvedValue({ _id: "60c72b2f9b1d8b001c8e4a50", staffId: { roleId: { level: 1 } } })
       });
+      (TurnAssignmentModel.findOne as any).mockResolvedValueOnce(null);
       (TurnAssignmentModel.findByIdAndUpdate as any).mockReturnValue(mockQuery);
 
       const response = await request(app)
@@ -274,6 +295,42 @@ describe("Turn Assignment Controller - Integration", () => {
       const response = await request(app).delete("/api/assignments/60c72b2f9b1d8b001c8e4a51");
 
       expect(response.status).toBe(404);
+    });
+  });
+
+  describe("Remediación G-05 (TDD RED)", () => {
+    it("GET /api/assignments?service[$ne]=null responde 400", async () => {
+      const response = await request(app).get("/api/assignments?service[$ne]=null");
+      expect(response.status).toBe(400);
+    });
+
+    it("PUT y DELETE /api/assignments/:id responden 403 si el período está CLOSED", async () => {
+      const periodLock = await import("../../middleware/period-lock.middleware");
+      (periodLock.checkPeriodLockRange as any).mockImplementation(
+        async (_req: any, res: any) => {
+          res.status(403).json({ message: "Período cerrado", code: "PERIOD_LOCKED" });
+          return false;
+        }
+      );
+
+      (TurnAssignmentModel.findById as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue({
+          _id: "60c72b2f9b1d8b001c8e4a50",
+          staffId: { _id: "staff123", roleId: { level: 1 } },
+          start_date: new Date("2024-01-01"),
+          end_date: new Date("2024-01-31"),
+        }),
+      });
+
+      const putRes = await request(app)
+        .put("/api/assignments/60c72b2f9b1d8b001c8e4a50")
+        .send({ end_date: "2024-01-31T23:59:59.999Z" });
+      expect(putRes.status).toBe(403);
+
+      const delRes = await request(app).delete("/api/assignments/60c72b2f9b1d8b001c8e4a50");
+      expect(delRes.status).toBe(403);
+
+      (periodLock.checkPeriodLockRange as any).mockResolvedValue(true);
     });
   });
 });

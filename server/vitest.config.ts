@@ -18,6 +18,8 @@ export default defineConfig({
         "**/*.config.ts",
         "app.ts",
         "server.ts",
+        "scripts/**",
+        "migrations/**",
       ],
     },
   },

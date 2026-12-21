@@ -83,14 +83,14 @@ test.describe('User Management', () => {
     await roleOption.waitFor({ state: 'visible', timeout: 5000 })
     await roleOption.click()
 
-    const selectContratoContainer = activeModal.getByText(/^Tipo Contrato$/).locator('..')
+    const selectContratoContainer = activeModal.locator('label', { hasText: 'Tipo Contrato' }).locator('..')
     await selectContratoContainer.getByRole('combobox').click({ force: true })
     const contratoOption = selectContratoContainer.locator('.vs__dropdown-option').first()
     await contratoOption.waitFor({ state: 'visible', timeout: 5000 })
     await contratoOption.click()
 
-    // Habilitado is now a switch, assert its state
-    await expect(activeModal.getByText('Habilitado', { exact: true })).toBeVisible()
+    // Disponibilidad Operativa switch and status badge
+    await expect(activeModal.getByText('Habilitado para Turnos')).toBeVisible()
     await page.waitForTimeout(500)
 
     const saveBtn = activeModal.getByRole('button', { name: /Guardar Usuario/i })

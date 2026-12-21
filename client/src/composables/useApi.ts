@@ -2,9 +2,17 @@ import { axiosInstance, axiosPrivateInstance } from '../config/axios'
 import type { AxiosInstance } from 'axios'
 
 export let interceptorsInitialized = false
+let isForcingLogout = false
 
 export function resetInterceptors() {
   interceptorsInitialized = false
+  isForcingLogout = false
+}
+
+function isLogoutUrl(url?: string): boolean {
+  if (!url) return false
+  const pathname = url.split(/[?#]/)[0] ?? ''
+  return /(?:^|\/)auth\/logout\/?$/.test(pathname)
 }
 
 let getAccessTokenFn = () => ''
@@ -27,8 +35,9 @@ export function setupAxiosInterceptors() {
 
   axiosPrivateInstance.interceptors.request.use(async (config) => {
     const token = getAccessTokenFn()
-    
-    if (token && !config.headers['Authorization']) {
+    const skipAuthHeader = isForcingLogout && isLogoutUrl(config.url)
+
+    if (!skipAuthHeader && token && !config.headers['Authorization']) {
       config.headers['Authorization'] = `Bearer ${token}`
     }
     return config
@@ -38,17 +47,27 @@ export function setupAxiosInterceptors() {
     (response) => response,
     async (error) => {
       const prevRequest = error?.config
+      const shouldSkipRefresh = isForcingLogout || isLogoutUrl(prevRequest?.url)
 
-      if ((error?.response?.status === 401 || error?.response?.status === 403) && !prevRequest.sent) {
+      if (
+        error?.response?.status === 401 &&
+        prevRequest &&
+        !prevRequest.sent &&
+        !shouldSkipRefresh
+      ) {
         prevRequest.sent = true
         try {
           const newAccessToken = await refreshTokenFn()
           prevRequest.headers['Authorization'] = `Bearer ${newAccessToken}`
           return axiosPrivateInstance(prevRequest)
         } catch (refreshError) {
-          console.error('Auto-logout failed, forcing redirect', refreshError)
-          await logoutFn()
-          window.location.href = '/login'
+          isForcingLogout = true
+          try {
+            await logoutFn()
+          } finally {
+            isForcingLogout = false
+          }
+          window.location.href = '/'
           return Promise.reject(refreshError)
         }
       }

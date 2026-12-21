@@ -5,6 +5,9 @@ import { type ReplacementRegistration, type SubstitutionPayload } from '@/types/
 import type { AxiosInstance } from 'axios'
 import { getDatesInRange } from '@/utils/date-utils'
 
+const REPLACEMENT_BATCH_LIMIT = 100
+const MAX_REPLACEMENT_PAGES = 20
+
 export const useReplacementStore = defineStore('replacement', {
   state: () => ({
     // Server-side pagination: only store current page
@@ -37,6 +40,8 @@ export const useReplacementStore = defineStore('replacement', {
     filtroRutSaliente: '' as string,
     filtroRutEntrante: '' as string,
     filtroServicio: '' as string,
+    filtroEstado: 'active' as string,
+    filtroMotivo: '' as string,
     fechaInicio: '' as string,
     fechaFin: '' as string
   }),
@@ -69,8 +74,9 @@ export const useReplacementStore = defineStore('replacement', {
         // 1. Filtrar los reemplazos donde este funcionario es el ENTRANTE (Ya está trabajando)
         const reemplazosDelFuncionario = data.filter(
           (r) =>
-            String(getId(r.id_entrante)) === String(funcionarioId) ||
-            r.rut_entrante === funcionarioId
+            !['ANULADO', 'CANCELADO', 'RECHAZADO'].includes((r.status || '').toUpperCase()) &&
+            (String(getId(r.id_entrante)) === String(funcionarioId) ||
+            r.rut_entrante === funcionarioId)
         )
 
         // 2. Expandir los rangos de fechas de cada reemplazo a días individuales
@@ -94,8 +100,9 @@ export const useReplacementStore = defineStore('replacement', {
         // 1. Filtrar reemplazos donde es SALIENTE
         const ausencias = data.filter(
           (r) =>
-            String(getId(r.id_saliente)) === String(funcionarioId) ||
-            r.rut_saliente === funcionarioId
+            !['ANULADO', 'CANCELADO', 'RECHAZADO'].includes((r.status || '').toUpperCase()) &&
+            (String(getId(r.id_saliente)) === String(funcionarioId) ||
+            r.rut_saliente === funcionarioId)
         )
 
         // 2. Expand ranges
@@ -123,6 +130,8 @@ export const useReplacementStore = defineStore('replacement', {
       fechaFin?: string | Date | null
       rutSaliente?: string
       rutEntrante?: string
+      status?: string
+      motivo?: string
     }) {
       const authStore = useAuthStore()
       const apiPrivate: AxiosInstance = authStore.usePrivateApi()
@@ -138,6 +147,8 @@ export const useReplacementStore = defineStore('replacement', {
 
       const queryParams = {
         ...params,
+        status: params.status !== undefined ? params.status : (this.filtroEstado || undefined),
+        motivo: params.motivo !== undefined ? params.motivo : (this.filtroMotivo || undefined),
         fechaInicio: formatDate(params.fechaInicio),
         fechaFin: formatDate(params.fechaFin)
       }
@@ -178,10 +189,52 @@ export const useReplacementStore = defineStore('replacement', {
       }
     },
 
-    // 🚀 NEW: Check conflicts without mutating state (for Modals)
-    async checkConflicts(params: { search: string; limit?: number }) {
+    async fetchAllActiveReplacementsBatched(params?: {
+      status?: string
+      maxPages?: number
+    }): Promise<ReplacementRegistration[]> {
       const authStore = useAuthStore()
       const apiPrivate: AxiosInstance = authStore.usePrivateApi()
+      const maxPages = Math.max(1, params?.maxPages ?? MAX_REPLACEMENT_PAGES)
+      const baseQuery: { limit: number; status?: string } = {
+        limit: REPLACEMENT_BATCH_LIMIT,
+        ...(params?.status ? { status: params.status } : {})
+      }
+
+      const extractItems = (res: any): ReplacementRegistration[] => {
+        if (Array.isArray(res)) return res
+        if (Array.isArray(res?.reemplazos)) return res.reemplazos
+        if (Array.isArray(res?.data?.reemplazos)) return res.data.reemplazos
+        return []
+      }
+
+      const firstResponse = await ReplacementService.mostrarReemplazos(apiPrivate, {
+        page: 1,
+        ...baseQuery
+      })
+
+      const allReplacements: ReplacementRegistration[] = [...extractItems(firstResponse)]
+
+      if (Array.isArray(firstResponse)) {
+        return allReplacements
+      }
+
+      const reportedTotalPages = Number(firstResponse?.pagination?.totalPages) || 1
+      const totalPages = Math.min(reportedTotalPages, maxPages)
+
+      for (let page = 2; page <= totalPages; page++) {
+        const pageResponse = await ReplacementService.mostrarReemplazos(apiPrivate, {
+          page,
+          ...baseQuery
+        })
+        allReplacements.push(...extractItems(pageResponse))
+      }
+
+      return allReplacements
+    },
+
+    // 🚀 NEW: Check conflicts without mutating state (for Modals)
+    async checkConflicts(params: { search: string; limit?: number }) {
       const searchTerm = params.search
 
       // Helper: Normalize RUT (remove dots, lowercase) for comparison
@@ -193,20 +246,15 @@ export const useReplacementStore = defineStore('replacement', {
       const normalizedSearch = normalize(searchTerm)
 
       try {
-        // WORKAROUND: Fetch ALL active replacements to manually filter client-side
+        // Fetch active replacements in <= 100 batches to manually filter client-side
         // This ensures we find records where the IStaff is 'Entrante', which might be missed by backend search.
-        const response = await ReplacementService.mostrarReemplazos(apiPrivate, { limit: 1000 })
+        const allReplacements = await this.fetchAllActiveReplacementsBatched()
 
-        let allReplacements: ReplacementRegistration[] = []
-
-        if (response.reemplazos) {
-          allReplacements = response.reemplazos
-        } else if (Array.isArray(response)) {
-          allReplacements = response
-        }
-
-        // Filter: Match normalized RUT or ID in either role
+        // Filter: Exclude cancelled/annulled/rejected and match normalized RUT or ID in either role
         const matches = allReplacements.filter((r) => {
+          if (['ANULADO', 'CANCELADO', 'RECHAZADO'].includes((r.status || '').toUpperCase())) {
+            return false
+          }
           const sRut = normalize(r.rut_saliente)
           const eRut = normalize(r.rut_entrante)
           const sId = String(r.id_saliente)
@@ -225,8 +273,8 @@ export const useReplacementStore = defineStore('replacement', {
           fecha_inicio: String(r.fecha_inicio).slice(0, 10),
           fecha_termino: String(r.fecha_termino).slice(0, 10)
         }))
-      } catch (error) {
-        console.error('Error checking conflicts:', error)
+      } catch {
+        this.error = 'No se pudieron verificar conflictos de reemplazo.'
         return []
       }
     },
@@ -504,6 +552,8 @@ export const useReplacementStore = defineStore('replacement', {
       this.filtroRutEntrante = ''
       this.fechaInicio = ''
       this.fechaFin = ''
+      this.filtroEstado = 'active'
+      this.filtroMotivo = ''
     },
 
     clearState() {

@@ -6,6 +6,7 @@ export interface IPeriod extends Document {
   status: "OPEN" | "CLOSED";
   closedAt?: Date;
   closedBy?: mongoose.Types.ObjectId;
+  unlockedUsers: mongoose.Types.ObjectId[];
   // Mapa serviceId → S3 key del PDF generado por el Worker en el cierre mensual
   pdfUrls: Map<string, string>;
 }
@@ -17,6 +18,7 @@ const PeriodSchema = new Schema(
     status: { type: String, enum: ["OPEN", "CLOSED"], default: "OPEN" },
     closedAt: { type: Date },
     closedBy: { type: Schema.Types.ObjectId, ref: "Staff" },
+    unlockedUsers: { type: [Schema.Types.ObjectId], ref: "Staff", default: [] },
     // Non-breaking: campo nuevo con default vacío
     pdfUrls: { type: Map, of: String, default: () => new Map() },
   },

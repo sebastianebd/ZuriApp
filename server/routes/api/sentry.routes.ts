@@ -2,6 +2,7 @@ import { Router, Request, Response } from "express";
 import axios from "axios";
 import logger from "../../config/logger.config";
 import { generalLimiter } from "../../config/limiter.config";
+import env from "../../config/env.config";
 
 const router = Router();
 
@@ -11,6 +12,10 @@ const router = Router();
 // Este endpoint actúa como un proxy reverso ligero que reenvía los eventos desde nuestro dominio.
 // [SECURITY] Rate-limited para prevenir uso como amplificador DoS.
 router.post("/tunnel", generalLimiter, async (req: Request, res: Response) => {
+  if (env.isLocal) {
+    return res.status(204).end();
+  }
+
   try {
     const envelope = req.body;
 
@@ -53,7 +58,7 @@ router.post("/tunnel", generalLimiter, async (req: Request, res: Response) => {
     // [SECURITY] Whitelist de hosts permitidos — previene SSRF
     const ALLOWED_SENTRY_HOST = "ingest.sentry.io";
     if (host !== ALLOWED_SENTRY_HOST) {
-      return res.status(400).json({ error: "DSN host no permitido" });
+      return res.status(400).json({ success: false, message: "DSN host no permitido" });
     }
 
     const sentryUrl = `https://${host}/api/${projectId}/envelope/`; // Endpoint de ingestión oficial
@@ -74,8 +79,8 @@ router.post("/tunnel", generalLimiter, async (req: Request, res: Response) => {
   } catch (error) {
     logger.error("Error tunneling to Sentry:", error);
     return res.status(500).json({
-      error: "Tunnel failed",
-      details: error instanceof Error ? error.message : String(error),
+      success: false,
+      message: "Tunnel failed",
     });
   }
 });

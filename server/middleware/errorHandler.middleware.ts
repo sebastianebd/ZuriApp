@@ -1,11 +1,12 @@
 import { Request, Response, NextFunction } from "express";
 import logger from "../config/logger.config";
 import { AppError } from "../errors/app-error";
+import env from "../config/env.config";
 
 /**
  * Manejador Global de Errores
  * Centraliza la captura de excepciones no controladas para evitar fugas de información técnica
- * al cliente en producción (Stack Traces), manteniendo logs detallados internamente.
+ * al cliente en entornos desplegados (Stack Traces), manteniendo logs detallados internamente.
  */
 function errorHandlerMiddleware(
   err: any,
@@ -20,14 +21,14 @@ function errorHandlerMiddleware(
   const isOperational = err instanceof AppError;
   const message = isOperational
     ? err.message
-    : (process.env.NODE_ENV === "development" ? err.message : "Error interno del servidor");
+    : (env.isLocal ? err.message : "Error interno del servidor");
 
   // Encolamos la respuesta segura.
-  // En Desarrollo exponemos el stack para debugging rápido.
+  // Exclusivamente en Local exponemos el stack para debugging rápido.
   res.status(status).json({
     success: false,
     message,
-    stack: process.env.NODE_ENV === "development" ? err.stack : undefined,
+    stack: env.isLocal ? err.stack : undefined,
   });
 }
 

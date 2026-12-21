@@ -17,6 +17,17 @@ export const createShiftExceptionSchema = z.object({
   }),
 });
 
+export const getShiftExceptionsQuerySchema = z.object({
+  query: z.object({
+    assignment_id: z
+      .string()
+      .regex(/^[0-9a-fA-F]{24}$/, "ID de asignación inválido")
+      .optional(),
+    start_date: z.string().trim().min(1).optional(),
+    end_date: z.string().trim().min(1).optional(),
+  }),
+});
+
 export type CreateShiftExceptionInput = z.infer<
   typeof createShiftExceptionSchema
 >["body"];

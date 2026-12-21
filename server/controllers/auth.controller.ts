@@ -2,6 +2,15 @@ import { Request, Response } from "express";
 import authService from "../services/auth.service";
 import logger from "../config/logger.config";
 import { AuthRequest } from "../middleware/authentication.middleware";
+import env from "../config/env.config";
+import { maskRut } from "../utils/mask.util";
+
+const getRefreshCookieOptions = () => ({
+  httpOnly: true, // Prevención XSS: Cookie inaccesible desde JS del cliente
+  sameSite: (env.isDeployed ? "none" : "lax") as "none" | "lax", // 'none' requerido para Cross-Site en Dokploy Stage y Prod
+  secure: env.isDeployed, // Solo HTTPS en entornos desplegados
+});
+
 async function login(req: Request, res: Response) {
   try {
     // Captura de metadatos de conexión para auditoría de seguridad
@@ -17,15 +26,12 @@ async function login(req: Request, res: Response) {
       userAgent,
     });
     res
-      .cookie("refresh_token", refreshToken, {
-        httpOnly: true, // Prevención XSS: Cookie inaccesible desde JS del cliente
-        sameSite: process.env.NODE_ENV === "production" ? "none" : "lax", // 'None' necesario para Cross-Site en Prod (si front y back están en dominios distintos)
-        secure: process.env.NODE_ENV === "production", // Solo HTTPS en Prod
-      })
+      .cookie("refresh_token", refreshToken, getRefreshCookieOptions())
       .json({ access_token: accessToken, account, staff });
 
+    const safeLoginRut = env.isLocal ? account.name : maskRut(account.name);
     logger.info(
-      `✅ Login exitoso: ${account.name} ${staff.firstName} ${staff.lastName}`,
+      `✅ Login exitoso: ${safeLoginRut} ${staff.firstName} ${staff.lastName}`,
     );
   } catch (error: any) {
     const statusCode = error.statusCode || error.status || 500;
@@ -36,16 +42,15 @@ async function login(req: Request, res: Response) {
 async function logout(req: AuthRequest, res: Response) {
   try {
     await authService.logout(req.cookies.refresh_token);
-    // Limpieza de cookie segura
-    res.clearCookie("refresh_token", {
-      httpOnly: true,
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      secure: process.env.NODE_ENV === "production",
-    });
+    // Limpieza de cookie segura con mismos atributos SameSite y Secure
+    res.clearCookie("refresh_token", getRefreshCookieOptions());
 
     if (req.staff) {
+      const safeLogoutRut = env.isLocal
+        ? req.account?.rut
+        : maskRut(req.account?.rut);
       logger.info(
-        `👋 Logout realizado: User ${req.account?.name} ${req.staff.firstName} ${req.staff.lastName}`,
+        `👋 Logout realizado: User ${safeLogoutRut} ${req.staff.firstName} ${req.staff.lastName}`,
       );
     }
     res.sendStatus(204);
@@ -127,7 +132,7 @@ async function getHistory(req: AuthRequest, res: Response) {
 /**
  * POST /api/auth/reset-password
  * Permite al funcionario establecer una contraseña nueva a través del One-Time Link.
- * El token se invalida una vez que la contraseña es guardada con éxito.
+ * Delega el consumo atómico del token a authService.resetPassword.
  */
 async function resetPassword(req: Request, res: Response) {
   try {
@@ -137,16 +142,7 @@ async function resetPassword(req: Request, res: Response) {
       return res.status(400).json({ message: "La contraseña debe tener al menos 8 caracteres" });
     }
 
-    // Importación nombrada (no default) para validar el token
-    const { validateResetToken } = await import("../services/auth.service");
-    const user = await validateResetToken(token);
-
-    user.password = password;
-    // Invalida el token borrándolo de la BD — el link queda inutilizable tras este punto
-    user.resetPasswordToken = undefined;
-    user.resetPasswordExpire = undefined;
-
-    await user.save();
+    await authService.resetPassword(token, password);
 
     res.status(200).json({ message: "Contraseña restablecida exitosamente" });
   } catch (error: any) {

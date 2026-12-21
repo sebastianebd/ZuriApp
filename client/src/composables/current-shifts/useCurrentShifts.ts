@@ -12,6 +12,7 @@ import { useTurnAssignmentStore } from '@/stores/turn-assignment.store'
 import { useShiftExceptionStore } from '@/stores/shift-exception.store'
 import { useTurnTypeStore } from '@/stores/turn-type.store'
 import { useTurnSiglaStore } from '@/stores/turn-sigla.store'
+import { useAlertStore } from '@/stores/alert.store'
 
 
 export function useCurrentShifts(props: {
@@ -19,6 +20,7 @@ export function useCurrentShifts(props: {
   historyMode?: boolean
   externalFilters?: any
 }) {
+  const alertStore = useAlertStore()
   const serviceStore = useServiceStore()
   const replacementStore = useReplacementStore()
   const turnAssignmentStore = useTurnAssignmentStore()
@@ -32,7 +34,7 @@ export function useCurrentShifts(props: {
   const loadingExceptions = computed(() => exceptionStore.loading)
   const loadingAssignments = computed(() => turnAssignmentStore.loading)
 
-  const state = useShiftsState()
+  const state = useShiftsState(props)
   const grid = useShiftsGrid(state, props)
   const exceptions = useShiftsExceptions(state, grid, props)
   const tooltip = useShiftsTooltip(grid.getShiftTooltip)
@@ -45,6 +47,23 @@ export function useCurrentShifts(props: {
       const endOfMonth = new Date(state.currentYear.value, state.currentMonth.value + 1, 0)
 
       await serviceStore.fetchServices()
+
+      // Validate that the restored service still exists in fetched services
+      if (state.selectedService.value && !props.historyMode && (serviceStore.services?.length || 0) > 0) {
+        const serviceExists = serviceStore.services.some(
+          (s: any) => s._id === state.selectedService.value
+        )
+        if (!serviceExists) {
+          state.selectedService.value = null
+          if (typeof localStorage !== 'undefined') {
+            try {
+              localStorage.removeItem('zuriapp_shifts_selected_service')
+            } catch {
+              // Ignorar si localStorage no está disponible en el navegador
+            }
+          }
+        }
+      }
 
       const activeServiceFilter = props.historyMode
         ? props.externalFilters?.service
@@ -87,6 +106,7 @@ export function useCurrentShifts(props: {
 
   watch(activeServiceComputed, (newService, oldService) => {
     if (newService !== oldService) {
+      alertStore.fetchAlerts(newService || undefined)
       loadData()
     }
   })
@@ -97,6 +117,7 @@ export function useCurrentShifts(props: {
   })
 
   onMounted(() => {
+    alertStore.fetchAlerts(activeServiceComputed.value || undefined)
     loadData()
   })
 
@@ -106,6 +127,10 @@ export function useCurrentShifts(props: {
       ? props.externalFilters.service
       : state.selectedService.value
     return serviceStore.getServiceName(currentId)
+  })
+
+  const turnSiglas = computed(() => {
+    return turnSiglaStore.siglas.filter((s) => s.activo !== false)
   })
 
   return {
@@ -119,6 +144,9 @@ export function useCurrentShifts(props: {
     loadingExceptions,
     loadingAssignments,
     selectedServiceName,
+    turnSiglas,
+    exceptionStore,
+    serviceStore,
     ...tooltip
   }
 }

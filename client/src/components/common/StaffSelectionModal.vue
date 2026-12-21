@@ -230,17 +230,31 @@ const itemsPerPage = 10
 // Selection AuthState
 const selectedUsers = ref<IStaff[]>([])
 
+const STAFF_BATCH_LIMIT = 100
+const MAX_STAFF_PAGES = 20
+
 // Init
 onMounted(async () => {
   loadingUsers.value = true
   try {
-    const response = await staffStore.fetchPaginated({ page: 1, limit: 500 })
-    if (response && response.staff) {
-      users.value = response.staff
-    } else {
-      // Fallback
-      users.value = []
+    const allStaff: IStaff[] = []
+    let page = 1
+    let totalServerPages = 1
+
+    while (page <= totalServerPages && page <= MAX_STAFF_PAGES) {
+      const response = await staffStore.fetchPaginated({ page, limit: STAFF_BATCH_LIMIT })
+      const batch = Array.isArray(response?.staff) ? response.staff : []
+      allStaff.push(...batch)
+
+      const reportedTotalPages = response?.pagination?.totalPages
+      totalServerPages =
+        typeof reportedTotalPages === 'number' && reportedTotalPages > 0 ? reportedTotalPages : 1
+
+      if (batch.length === 0) break
+      page += 1
     }
+
+    users.value = allStaff
   } catch (error) {
     console.error('Error fetching users:', error)
   } finally {

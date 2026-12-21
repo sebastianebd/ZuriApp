@@ -4,15 +4,20 @@ import Account from "../../models/account.model";
 import Staff from "../../models/staff.model";
 import { emailQueue } from "../../queues/email.queue";
 import auditService from "../../services/audit.service";
-import crypto from "crypto";
+import socketService from "../../services/socket.service";
+import { generateResetToken } from "../../services/auth.service";
+import { AUDIT_ACTIONS, AUDIT_MODULES } from "../../constants/audit.constants";
 
 vi.mock("../../models/account.model");
 vi.mock("../../models/staff.model");
 vi.mock("../../services/audit.service");
-vi.mock("../../config/socket", () => ({
+vi.mock("../../services/socket.service", () => ({
   default: {
-    getIO: vi.fn().mockReturnValue({ emit: vi.fn() })
-  }
+    emitAccountSuspended: vi.fn(),
+  },
+}));
+vi.mock("../../services/auth.service", () => ({
+  generateResetToken: vi.fn(),
 }));
 vi.mock("../../queues/email.queue", () => ({
   emailQueue: {
@@ -26,26 +31,39 @@ describe("Account Service - Unit Tests", () => {
   });
 
   describe("createAccountForStaff()", () => {
-    it("debería crear una cuenta inactiva y agregar correo OTL a la cola", async () => {
+    it("debería crear una cuenta inactiva SIN llamar emailQueue.add dentro de la sesión y retornar otlEmailPayload", async () => {
       const mockStaff = { _id: "staff123", rut: "111-1", email: "test@test.com", firstName: "Test" };
       const sessionMock = {} as any;
-      (Account.create as any).mockResolvedValue([{ _id: "account1" }]);
+      const createdAccount = { _id: "account1", staffId: "staff123", rut: "111-1", isActive: false };
+      (Account.create as any).mockResolvedValue([createdAccount]);
 
-      await AccountService.createAccountForStaff(mockStaff, sessionMock);
+      const result = await AccountService.createAccountForStaff(mockStaff, sessionMock);
 
       expect(Account.create).toHaveBeenCalledWith(
         expect.arrayContaining([
           expect.objectContaining({
             staffId: "staff123",
             rut: "111-1",
-            isActive: false
-          })
+            isActive: false,
+          }),
         ]),
-        { session: sessionMock }
+        { session: sessionMock },
       );
-      expect(emailQueue.add).toHaveBeenCalledWith("sendOTL", expect.objectContaining({
-        to: "test@test.com"
-      }));
+      expect(emailQueue.add).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        account: createdAccount,
+        otlEmailPayload: expect.objectContaining({
+          to: "test@test.com",
+          subject: "Tus credenciales de acceso",
+          template: "otl-welcome",
+          context: expect.objectContaining({
+            name: "Test",
+            rut: "111-1",
+            token: expect.any(String),
+            resetLink: expect.stringContaining("/setup-password?token="),
+          }),
+        }),
+      });
     });
   });
 
@@ -64,35 +82,121 @@ describe("Account Service - Unit Tests", () => {
 
   describe("toggleAccountStatus()", () => {
     it("debería lanzar error 403 si reqRoleLevel <= targetRole.level", async () => {
-      (Staff.findById as any).mockReturnValue({
+      (Staff.findOne as any).mockReturnValue({
         populate: vi.fn().mockResolvedValue({
           _id: "staff123",
-          roleId: { level: 99 } // High level
-        })
+          roleId: { level: 99 },
+        }),
       });
 
       const reqAccount = { id: "admin", name: "admin" };
       await expect(AccountService.toggleAccountStatus("staff123", false, 1, reqAccount))
         .rejects.toThrow(/jerarquía/);
+      expect(Staff.findOne).toHaveBeenCalledWith({ _id: "staff123", isDeleted: false });
     });
 
-    it("debería cambiar el estado y registrar auditoría si permisos son válidos", async () => {
+    it("debería cambiar el estado, nunca retornar password, emitir vía socketService y auditar con constantes", async () => {
       const mockStaff = { _id: "staff123", firstName: "A", lastName: "B", roleId: { level: 1 } };
-      (Staff.findById as any).mockReturnValue({
-        populate: vi.fn().mockResolvedValue(mockStaff)
+      (Staff.findOne as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue(mockStaff),
       });
-      const mockAccount = { _id: "acc1", isActive: true, save: vi.fn().mockResolvedValue(true) };
+      const mockAccount = {
+        _id: "acc1",
+        staffId: "staff123",
+        rut: "111-1",
+        isActive: true,
+        password: "$2b$10$secretbcryptpasswordhash",
+        save: vi.fn().mockResolvedValue(true),
+        toObject: function () {
+          return {
+            _id: this._id,
+            staffId: this.staffId,
+            rut: this.rut,
+            isActive: this.isActive,
+            password: this.password,
+          };
+        },
+      };
       (Account.findOne as any).mockReturnValue({
-        select: vi.fn().mockResolvedValue(mockAccount)
+        select: vi.fn().mockResolvedValue(mockAccount),
       });
       (auditService.generateDiff as any).mockReturnValue("changed");
 
       const reqAccount = { id: "admin", name: "admin" };
-      await AccountService.toggleAccountStatus("staff123", false, 99, reqAccount);
+      const result = await AccountService.toggleAccountStatus("staff123", false, 99, reqAccount);
 
       expect(mockAccount.isActive).toBe(false);
       expect(mockAccount.save).toHaveBeenCalled();
-      expect(auditService.logAction).toHaveBeenCalled();
+      expect(result).not.toHaveProperty("password");
+      expect(result.isActive).toBe(false);
+      expect(socketService.emitAccountSuspended).toHaveBeenCalledWith("staff123");
+      expect(auditService.logAction).toHaveBeenCalledWith(
+        AUDIT_ACTIONS.MODIFICAR,
+        AUDIT_MODULES.FUNCIONARIOS,
+        reqAccount,
+        expect.any(String),
+        "changed",
+        "acc1",
+      );
+    });
+  });
+
+  describe("sendResetLink()", () => {
+    it("debería pasar account._id (NO staff._id) a generateResetToken y auditar con constantes", async () => {
+      const mockStaff = {
+        _id: "staff123",
+        firstName: "Ana",
+        lastName: "Silva",
+        email: "ana@hospital.cl",
+        rut: "12345678-9",
+        roleId: { level: 10, hasSystemAccess: true },
+      };
+      (Staff.findOne as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue(mockStaff),
+      });
+      (Account.findOne as any).mockResolvedValue({
+        _id: "acc999",
+        staffId: "staff123",
+      });
+      (generateResetToken as any).mockResolvedValue({ rawToken: "raw-reset-token" });
+
+      const reqAccount = { id: "admin", name: "admin" };
+      await AccountService.sendResetLink("staff123", 100, reqAccount);
+
+      expect(Staff.findOne).toHaveBeenCalledWith({ _id: "staff123", isDeleted: false });
+      expect(Account.findOne).toHaveBeenCalledWith({ staffId: "staff123" });
+      expect(generateResetToken).toHaveBeenCalledWith("acc999");
+      expect(emailQueue.add).toHaveBeenCalledWith(
+        "send-welcome-email",
+        expect.objectContaining({ to: "ana@hospital.cl", isReset: true }),
+      );
+      expect(auditService.logAction).toHaveBeenCalledWith(
+        AUDIT_ACTIONS.MODIFICAR,
+        AUDIT_MODULES.FUNCIONARIOS,
+        reqAccount,
+        expect.any(String),
+        "resetPasswordToken generado",
+        "staff123",
+      );
+    });
+
+    it("debería lanzar 404 si la cuenta asociada al staff no existe", async () => {
+      const mockStaff = {
+        _id: "staff123",
+        firstName: "Ana",
+        lastName: "Silva",
+        email: "ana@hospital.cl",
+        rut: "12345678-9",
+        roleId: { level: 10, hasSystemAccess: true },
+      };
+      (Staff.findOne as any).mockReturnValue({
+        populate: vi.fn().mockResolvedValue(mockStaff),
+      });
+      (Account.findOne as any).mockResolvedValue(null);
+
+      await expect(
+        AccountService.sendResetLink("staff123", 100, { id: "admin", name: "admin" }),
+      ).rejects.toMatchObject({ status: 404 });
     });
   });
 });

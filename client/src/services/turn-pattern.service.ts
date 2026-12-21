@@ -1,14 +1,3 @@
-export type TurnType = 'TERCER TURNO' | 'CUARTO TURNO' | 'DIURNO'
-export type ShiftType = 'LARGO' | 'NOCHE' | 'LIBRE'
-
-// Patterns definitions
-// TERCER TURNO: L - N - X - X
-// CUARTO TURNO: L - L - N - N - X - X
-export const PATTERNS: Record<string, ShiftType[]> = {
-  'TERCER TURNO': ['LARGO', 'NOCHE', 'LIBRE', 'LIBRE'],
-  'CUARTO TURNO': ['LARGO', 'LARGO', 'NOCHE', 'NOCHE', 'LIBRE', 'LIBRE']
-}
-
 /**
  * Calculates the difference in days between two dates.
  * Discards time components (treats as start of day UTC to avoid DST issues).
@@ -64,6 +53,5 @@ export const calculateShift = <T>(
 }
 
 export default {
-  calculateShift,
-  PATTERNS
+  calculateShift
 }

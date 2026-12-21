@@ -4,10 +4,15 @@ import authMiddleware, {
   requirePermission,
 } from "../../middleware/authentication.middleware";
 import { validateSchema } from "../../middleware/validate.middleware";
+import { validateObjectId } from "../../middleware/validate-object-id.middleware";
 import {
   createReplacementSchema,
   updateReplacementSchema,
   substitutionSchema,
+  finalizeReplacementSchema,
+  getReplacementsQuerySchema,
+  getGridReplacementsQuerySchema,
+  getHistorialPaginadoQuerySchema,
 } from "../../schemas/replacement.schema";
 const router = express.Router();
 
@@ -36,6 +41,7 @@ router.post(
 router.put(
   "/:id",
   requirePermission("replacement.update"),
+  validateObjectId(),
   validateSchema(updateReplacementSchema),
   replacementController.actualizarReemplazo,
 );
@@ -43,12 +49,15 @@ router.put(
 router.put(
   "/finalizar/:id",
   requirePermission("replacement.update"),
+  validateObjectId(),
+  validateSchema(finalizeReplacementSchema),
   replacementController.finalizarReemplazo,
 );
 
 router.put(
   "/anular/:id",
   requirePermission("replacement.update"),
+  validateObjectId(),
   replacementController.anularReemplazo,
 ); // Anular se considera una actualización de estado (Soft Delete lógico)
 
@@ -65,12 +74,14 @@ router.post(
 router.get(
   "/grid",
   requirePermission("shifts.view"),
+  validateSchema(getGridReplacementsQuerySchema),
   replacementController.obtenerReemplazosGrilla,
 );
 
 router.get(
   "/",
   requirePermission("replacement.view"),
+  validateSchema(getReplacementsQuerySchema),
   replacementController.mostrarReemplazos,
 ); // Filtra por activos
 
@@ -83,12 +94,14 @@ router.get(
 router.get(
   "/historial-paginado",
   requirePermission("replacement.view"),
+  validateSchema(getHistorialPaginadoQuerySchema),
   replacementController.mostrarHistorialPaginado,
 );
 
 router.get(
   "/:id",
   requirePermission("replacement.view"),
+  validateObjectId(),
   replacementController.obtenerHistorialStaff,
 );
 

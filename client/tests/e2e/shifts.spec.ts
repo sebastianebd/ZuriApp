@@ -12,7 +12,9 @@ test.describe('Shifts Management', () => {
     await page.waitForLoadState('networkidle')
 
     // Check Header Text
-    await expect(page.getByText('Grilla de Turnos')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('heading', { name: 'Gestión de Turnos' })).toBeVisible({
+      timeout: 10000
+    })
 
     // Check Service Filter presence (v-select component)
     const serviceFilter = page.locator('.custom-v-select').first()
@@ -28,18 +30,17 @@ test.describe('Shifts Management', () => {
 
     // Open Assignment Modal
     await page.click('button:has-text("Asignar Planta")')
-    await expect(page.getByText('Asignar Turno Planta')).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Asignar Turno Planta' })).toBeVisible()
 
     // Check that the user selection v-select is visible
-    // The component uses class "IStaff-select-planta"
-    const userSelect = page.locator('.IStaff-select-planta')
+    const userSelect = page.locator('.staff-v-select')
     await expect(userSelect).toBeVisible({ timeout: 5000 })
 
     // Verify the label is present
     await expect(page.getByText('Funcionario (PLANTA)')).toBeVisible()
 
-    // Check for Service field (use exact match to avoid sidebar link)
-    await expect(page.getByText('Servicio', { exact: true })).toBeVisible()
+    // Check for Service field
+    await expect(page.getByText('Servicio Clínico')).toBeVisible()
 
     // Check for Turn Type field
     await expect(page.getByText('Tipo de Turno')).toBeVisible()
