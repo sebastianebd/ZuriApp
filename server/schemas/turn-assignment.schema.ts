@@ -12,7 +12,7 @@ export const createTurnAssignmentSchema = z.object({
     // DateTime Strict:
     // Exigimos formato ISO completo para evitar ambigüedades de zona horaria en la asignación.
     start_date: z.string().datetime(),
-    end_date: z.string().datetime().optional(),
+    end_date: z.string().datetime(),
   }),
 });
 
@@ -26,5 +26,13 @@ export const updateTurnAssignmentSchema = z.object({
     turn_type: z.string().optional(),
     start_date: z.string().datetime().optional(),
     end_date: z.string().datetime().optional(),
+  }),
+});
+
+export const getTurnAssignmentsQuerySchema = z.object({
+  query: z.object({
+    staffId: z.string().trim().min(1).optional(),
+    user_id: z.string().trim().min(1).optional(),
+    service: z.string().trim().min(1).optional(),
   }),
 });

@@ -17,7 +17,7 @@ export const toggleAccountStatus = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in toggleAccountStatus: ${error.message}`);
     const statusCode = error.statusCode || error.status || 500;
-    res.status(statusCode).json({ message: error.message || "Error al actualizar estado de cuenta", error });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al actualizar estado de cuenta" });
   }
 };
 
@@ -29,7 +29,7 @@ export const sendResetLink = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in sendResetLink: ${error.message}`);
     const statusCode = error.statusCode || error.status || 500;
-    res.status(statusCode).json({ message: error.message || "Error al enviar enlace", error });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al enviar enlace" });
   }
 };
 
@@ -40,6 +40,6 @@ export const getAccountStatus = async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     logger.error(`Error in getAccountStatus: ${error.message}`);
     const statusCode = error.statusCode || error.status || 500;
-    res.status(statusCode).json({ message: error.message || "Error al obtener estado de la cuenta", error });
+    res.status(statusCode).json({ success: false, message: error.message || "Error al obtener estado de la cuenta" });
   }
 };

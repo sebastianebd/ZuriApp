@@ -35,10 +35,22 @@ jobs:
         run: |
           cd server
           npm ci
+      - name: Type-check Server
+        run: |
+          cd server
+          npm run type-check
+      - name: Lint Server
+        run: |
+          cd server
+          npm run lint:check
+      - name: Build Server
+        run: |
+          cd server
+          npm run build
       - name: Run Server Tests
         run: |
           cd server
-          npm test
+          npm run test:run
         env:
           CI: true
 
@@ -56,10 +68,22 @@ jobs:
         run: |
           cd client
           npm ci --legacy-peer-deps
+      - name: Type-check Client
+        run: |
+          cd client
+          npm run type-check
+      - name: Lint Client
+        run: |
+          cd client
+          npm run lint:check
+      - name: Build Client
+        run: |
+          cd client
+          npm run build-only
       - name: Run Client Tests
         run: |
           cd client
-          npm test
+          npm run test:run
         env:
           CI: true
 
@@ -145,6 +169,8 @@ jobs:
           REFRESH_TOKEN_SECRET: test-refresh-secret-key-for-ci
           CLIENT_URL: http://localhost:5173
           DISABLE_CONCURRENT_SESSION: "true"
+          JWT_PORTAL_SECRET: test-portal-secret-key-for-ci
+          REDIS_URL: redis://localhost:6379
 
       - name: Start Frontend Server
         run: |
@@ -192,6 +218,8 @@ jobs:
         env:
           CI: true
           DEBUG: pw:api
+          E2E_RUT: ${{ secrets.E2E_RUT }}
+          E2E_PASSWORD: ${{ secrets.E2E_PASSWORD }}
 
       - name: Upload Playwright Report
         uses: actions/upload-artifact@v4

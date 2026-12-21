@@ -13,7 +13,8 @@ async function getReplacementStats(req: AuthRequest, res: Response) {
   } catch (error: any) {
     const statusCode = error.statusCode || error.status || 500;
     res.status(statusCode).json({
-      message: error.message || "Error al obtener estadísticas de reemplazos", error
+      success: false,
+      message: error.message || "Error al obtener estadísticas de reemplazos",
     });
   }
 }
@@ -26,7 +27,8 @@ async function getServiceStats(req: AuthRequest, res: Response) {
   } catch (error: any) {
     const statusCode = error.statusCode || error.status || 500;
     res.status(statusCode).json({
-      message: error.message || "Error al obtener estadísticas de servicios", error
+      success: false,
+      message: error.message || "Error al obtener estadísticas de servicios",
     });
   }
 }
@@ -39,7 +41,8 @@ async function getRecentActivity(req: AuthRequest, res: Response) {
   } catch (error: any) {
     const statusCode = error.statusCode || error.status || 500;
     res.status(statusCode).json({
-      message: error.message || "Error al obtener actividad reciente", error
+      success: false,
+      message: error.message || "Error al obtener actividad reciente",
     });
   }
 }

@@ -10,7 +10,7 @@ Las pruebas se encuentran en `server/tests/`:
 
 - **`tests/unit/`**: Pruebas unitarias de servicios y utilidades (67+ tests)
   - `auth.service.test.ts` - 19 tests de autenticación
-  - `user.service.test.ts` - 20 tests de gestión de usuarios
+  - `staff.service.test.ts` - Tests de gestión de personal (Staff)
   - `replacement.service.test.ts` - 16 tests de reemplazos
   - `audit.service.test.ts` - 20 tests de auditoría
   - `notification.service.test.ts` - 2 tests de notificaciones
@@ -18,7 +18,7 @@ Las pruebas se encuentran en `server/tests/`:
 
 - **`tests/integration/`**: Pruebas de API completa con mocks (35 tests)
   - `auth.controller.test.ts` - 9 tests de endpoints de autenticación
-  - `user.controller.test.ts` - 2 tests de creación de usuarios (con MongoDB real)
+  - `staff.controller.test.ts` - Tests de endpoints de personal (Staff)
   - `replacement.controller.test.ts` - 8 tests de endpoints de reemplazos
   - `turn-assignment.controller.test.ts` - 11 tests de asignación de turnos
   - `audit.controller.test.ts` - 5 tests de auditoría
@@ -29,27 +29,27 @@ Las pruebas se encuentran en `server/tests/`:
 
 ```bash
 cd server
-npm test
+npm run test:run
 ```
 
-Esto ejecutará todas las pruebas y mostrará la cobertura.
+Esto ejecutará todas las pruebas una sola vez (sin modo watch).
 
 **Ejecutar solo tests unitarios:**
 
 ```bash
-npm test -- tests/unit
+npx vitest run tests/unit
 ```
 
 **Ejecutar solo tests de integración:**
 
 ```bash
-npm test -- tests/integration
+npx vitest run tests/integration
 ```
 
 **Ejecutar un archivo específico:**
 
 ```bash
-npm test -- tests/unit/auth.service.test.ts
+npx vitest run tests/unit/auth.service.test.ts
 ```
 
 ### Crear nueva prueba
@@ -118,12 +118,12 @@ Las pruebas están junto al código fuente:
 
 ```bash
 cd client
-npm test
+npm run test:run
 ```
 
 #### Notas Importantes
 
-- Usamos `shallow: true` en las pruebas de componentes para evitar renderizar hijos complejos como `v-calendar` o `v-select`.
+- Usamos `vi.mock` y stubs específicos para componentes de terceros complejos como `v-calendar` o `v-select`.
 - Para simular acciones de usuario: `await wrapper.find('button').trigger('click')`.
 
 ### 2.2 Tests E2E (Playwright)
@@ -175,11 +175,11 @@ Los tests E2E utilizan:
 
 - **Correr una sola vez (sin modo escucha):**
   ```bash
-  npm test -- --run
+  npm run test:run
   ```
 - **Ver cobertura de código:**
   ```bash
-  npm test -- --coverage
+  npx vitest run --coverage
   ```
 
 ### Tests E2E (Playwright)
@@ -235,10 +235,12 @@ Para ver un reporte completo de cobertura:
 
 ```bash
 # Backend
-cd server && npm test -- --coverage
+cd server
+npx vitest run --coverage
 
 # Frontend (unitarios)
-cd client && npm test -- --coverage
+cd client
+npx vitest run --coverage
 ```
 
 **Nota:** Los tests E2E no se incluyen en el reporte de cobertura de Vitest, pero validan flujos completos de usuario.
@@ -249,21 +251,21 @@ cd client && npm test -- --coverage
 
 ### Documentación Detallada
 
-Para un inventario completo de todos los tests con descripciones detalladas, consulta el archivo de inventario en la carpeta `brain/` del proyecto.
+Para el detalle de pruebas, consulta los archivos `.test.ts` en `server/tests/` y `client/src/`, junto con los specs en `.specs/`.
 
 ### Estructura de Tests
 
 ```
 server/tests/
-├── integration/          # Tests de API completa (35 tests)
+├── integration/          # Tests de API completa
 │   ├── auth.controller.test.ts
-│   ├── user.controller.test.ts
+│   ├── staff.controller.test.ts
 │   ├── replacement.controller.test.ts
 │   ├── turn-assignment.controller.test.ts
 │   └── audit.controller.test.ts
-└── unit/                 # Tests unitarios (67+ tests)
+└── unit/                 # Tests unitarios
     ├── auth.service.test.ts
-    ├── user.service.test.ts
+    ├── staff.service.test.ts
     ├── replacement.service.test.ts
     ├── audit.service.test.ts
     ├── notification.service.test.ts
@@ -282,13 +284,13 @@ client/tests/
 1. **Siempre ejecuta los tests antes de hacer commit**
 
    ```bash
-   npm test
+   npm run test:run
    ```
 
 2. **Verifica la cobertura de tus cambios**
 
    ```bash
-   npm test -- --coverage
+   npx vitest run --coverage
    ```
 
 3. **Los tests deben pasar en CI antes de mergear**

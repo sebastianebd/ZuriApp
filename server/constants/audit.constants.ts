@@ -15,6 +15,9 @@ export const AUDIT_ACTIONS = {
   FINALIZAR: "FINALIZAR",
   ANULAR: "ANULAR",
   SUSTITUCION: "SUSTITUCION",
+  CIERRE_MES: "CIERRE_MES",
+  EXCEPCION_CREADA: "EXCEPCION_CREADA",
+  EXCEPCION_REVOCADA: "EXCEPCION_REVOCADA",
 } as const;
 
 export const AUDIT_MODULES = {
@@ -25,6 +28,7 @@ export const AUDIT_MODULES = {
   SERVICIOS: "Servicios",
   TIPOS_TURNO: "Tipos de Turno",
   ROLES: "Roles y Cargos",
+  PERIODOS: "Períodos",
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];

@@ -4,12 +4,15 @@ import {
   ITurnAssignment,
 } from "../models/turn-assignment.model";
 import Staff, { IStaff } from "../models/staff.model";
-import Replacement, { IReplacement } from "../models/replacement.model";
+import Replacement, {
+  IReplacement,
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import Service from "../models/service.model";
 import { TurnSigla } from "../models/turn-sigla.model";
 import Period from "../models/period.model";
 import ReportSnapshot from "../models/report-snapshot.model";
-import dayjs from "dayjs";
+import { dayjs } from "../utils/date.util";
 import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
 import isSameOrAfter from "dayjs/plugin/isSameOrAfter";
 import { AppError } from "../errors/app-error";
@@ -376,9 +379,8 @@ export const getMonthlyReport = async ({
   year: number;
   staffId: string;
 }) => {
-  const startDate = dayjs()
-    .year(year)
-    .month(month - 1)
+  const startDate = dayjs
+    .utc(`${year}-${String(month).padStart(2, "0")}-01`)
     .startOf("month");
   const endDate = startDate.endOf("month");
   const daysInMonth = endDate.date();
@@ -388,7 +390,7 @@ export const getMonthlyReport = async ({
   if (!staff) throw new AppError(404, "Funcionario no encontrado");
 
   // 1. Cargar Definiciones de Siglas (Metadata de Turnos)
-  const siglasDocs = await TurnSigla.find({});
+  const siglasDocs = await TurnSigla.find({ deleted_at: null });
   const siglaMap = new Map<
     string,
     {
@@ -425,6 +427,7 @@ export const getMonthlyReport = async ({
     id_entrante: staffId,
     fecha_inicio: { $lte: endDate.toDate() },
     fecha_termino: { $gte: startDate.toDate() },
+    status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
   }).populate("turn_type_id");
 
   // 5. Identificar Servicios Involucrados
@@ -472,8 +475,9 @@ export const getMonthlySummaryWithSnapshot = async (month: number, year: number,
   const isPeriodClosed = period?.status === "CLOSED";
 
   if (isPeriodClosed) {
+    const staffObjectId = new mongoose.Types.ObjectId(userId);
     const existing = await ReportSnapshot.findOne({
-      user_id: new mongoose.Types.ObjectId(userId),
+      staffId: staffObjectId,
       period_id: period!._id,
     });
 
@@ -487,12 +491,19 @@ export const getMonthlySummaryWithSnapshot = async (month: number, year: number,
       staffId: userId,
     });
 
-    await ReportSnapshot.create({
-      user_id: new mongoose.Types.ObjectId(userId),
-      period_id: period!._id,
-      snapshot_data: data as Record<string, unknown>,
-      generated_at: new Date(),
-    });
+    await ReportSnapshot.findOneAndUpdate(
+      {
+        staffId: staffObjectId,
+        period_id: period!._id,
+      },
+      {
+        $setOnInsert: {
+          snapshot_data: data as Record<string, unknown>,
+          generated_at: new Date(),
+        },
+      },
+      { upsert: true },
+    );
 
     return { ...data, _fromSnapshot: false };
   }

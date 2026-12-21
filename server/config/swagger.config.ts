@@ -1,6 +1,11 @@
 import swaggerJsdoc from "swagger-jsdoc";
 import path from "path";
 
+const configDir =
+  typeof __dirname !== "undefined"
+    ? __dirname
+    : path.resolve(process.cwd(), "config");
+
 // Configuración de OpenAPI 3.0 (Swagger)
 // Define la estructura base de la documentación viva de la API.
 // Utiliza JSDoc en los controladores y rutas para generar la especificación final.
@@ -44,9 +49,10 @@ const options: swaggerJsdoc.Options = {
   },
   // Descubrimiento de Documentación
   // Escanea rutas y modelos buscando anotaciones @swagger / @openapi
+  // Soporta ejecución en desarrollo (*.ts) y build compilado (dist/**/*.js)
   apis: [
-    path.join(__dirname, "../routes/api/*.ts"),
-    path.join(__dirname, "../models/*.ts"),
+    path.join(configDir, "../routes/api/*.{ts,js}"),
+    path.join(configDir, "../models/*.{ts,js}"),
   ],
 };
 

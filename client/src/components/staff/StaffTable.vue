@@ -122,6 +122,28 @@
               </button>
 
               <button
+                v-if="canSendPortalInvite(usuario)"
+                @click="enviarAccesoPwa(usuario)"
+                class="btn-glass btn-portal-invite"
+                :disabled="sendingInviteIds.has(usuario._id)"
+                :title="
+                  sendingInviteIds.has(usuario._id)
+                    ? 'Enviando acceso PWA...'
+                    : 'Enviar acceso PWA'
+                "
+                aria-label="Enviar acceso PWA"
+              >
+                <span
+                  v-if="sendingInviteIds.has(usuario._id)"
+                  class="spinner-border spinner-border-sm"
+                  role="status"
+                  aria-hidden="true"
+                ></span>
+                <i v-else class="bi bi-whatsapp"></i>
+              </button>
+
+
+              <button
                 @click="$emit('detalle', usuario)"
                 class="btn-glass btn-history"
                 title="Ver Historial"
@@ -152,14 +174,18 @@
       @confirmar="eliminarUsuarioConfirmado"
       @cancelar="cerrarModal"
     />
+
+    <AlertMessage ref="alertRef" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import AlertMessage from '@/components/common/AlertMessage.vue'
 import ConfirmationModal from '@/components/common/ConfirmationModal.vue'
 import { useAuthStore } from '@/stores/auth.store'
 import { useRoleStore } from '@/stores/role.store'
+import { useStaffStore } from '@/stores/staff.store'
 import { formatTitleCase } from '@/utils/text-formatters'
 
 const props = defineProps<{
@@ -170,12 +196,15 @@ const props = defineProps<{
 const emit = defineEmits(['editar', 'eliminar', 'detalle'])
 const roleStore = useRoleStore()
 const authStore = useAuthStore()
+const staffStore = useStaffStore()
 
 // Refs
 const mostrarModal = ref(false)
 const mensajeModal = ref('')
 const usuarioAEliminar = ref<any>(null)
 const copiedId = ref<string | null>(null)
+const sendingInviteIds = ref<Set<string>>(new Set())
+const alertRef = ref<InstanceType<typeof AlertMessage> | null>(null)
 
 onMounted(() => {
   if (roleStore.roles.length === 0) {
@@ -224,6 +253,42 @@ function canDelete(targetUser: any) {
 
   // EXCEPTION: Level 100 can delete anyone (except themselves, blocked above)
   return myLevel > targetLevel || myLevel === 100
+}
+
+function hasValidPhone(phone: unknown): boolean {
+  if (typeof phone !== 'string') return false
+  return phone.replace(/\D/g, '').length >= 8
+}
+
+function canSendPortalInvite(targetUser: any): boolean {
+  return canEdit(targetUser) && Boolean(targetUser?.isActive) && hasValidPhone(targetUser?.phone)
+}
+
+async function enviarAccesoPwa(usuario: any) {
+  const staffId = usuario?._id
+  if (!staffId || sendingInviteIds.value.has(staffId)) return
+
+  const nextSending = new Set(sendingInviteIds.value)
+  nextSending.add(staffId)
+  sendingInviteIds.value = nextSending
+
+  try {
+    const response = await staffStore.sendPortalInvite(staffId)
+    const message = response?.message || 'Invitación al portal PWA enviada correctamente.'
+    alertRef.value?.show('Acceso PWA enviado', message, 'success', 3000)
+  } catch (error: unknown) {
+    const err = error as { status?: number; message?: string } | undefined
+    const isCooldown = err?.status === 429
+    const fallback = isCooldown
+      ? 'Debes esperar antes de reenviar la invitación PWA.'
+      : 'No se pudo enviar el acceso PWA.'
+    const title = isCooldown ? 'Espera antes de reenviar' : 'Error al enviar acceso'
+    alertRef.value?.show(title, err?.message || fallback, 'error', 4000)
+  } finally {
+    const remaining = new Set(sendingInviteIds.value)
+    remaining.delete(staffId)
+    sendingInviteIds.value = remaining
+  }
 }
 
 function confirmarEliminacion(usuario: any) {
@@ -459,6 +524,14 @@ async function copyCode(code: string) {
 .btn-edit:hover {
   background: #eff6ff;
   color: #3b82f6;
+}
+.btn-portal-invite:hover {
+  background: #ecfdf5;
+  color: #16a34a;
+}
+.btn-portal-invite:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 .btn-history:hover {
   background: #f0f9ff;

@@ -4,15 +4,34 @@ import app from "../../app";
 import AuditLog from "../../models/audit.model";
 import * as redisConfig from "../../config/redis.config";
 
-// Simulamos el middleware de autenticación para saltarnos la seguridad real.
-// Inyectamos un usuario "admin" ficticio para tener permisos totales durante estas pruebas.
+let mockHasAuditViewPermission = true;
+
+// Simulamos el middleware de autenticación para inyectar contexto desktop
+// respetando la verificación real de permisos (requirePermission).
 vi.mock("../../middleware/authentication.middleware", () => ({
-  default: (req: any, res: any, next: any) => {
-    req.staff = { _id: "admin_id", firstName: "TEST", lastName: "ADMIN", roleId: { level: 100 } };
+  default: (req: any, _res: any, next: any) => {
+    req.staff = {
+      _id: "admin_id",
+      firstName: "TEST",
+      lastName: "ADMIN",
+      roleId: {
+        level: mockHasAuditViewPermission ? 100 : 50,
+        permissions: mockHasAuditViewPermission ? ["audit.view"] : [],
+      },
+    };
     req.account = { id: "admin_id", name: "TEST ADMIN" };
     next();
   },
-  requirePermission: () => (req: any, res: any, next: any) => next(),
+  requirePermission: (permission: string) => (req: any, res: any, next: any) => {
+    const role = req.staff?.roleId;
+    if (role?.level === 100 || role?.permissions?.includes(permission)) {
+      return next();
+    }
+    return res.status(403).json({
+      success: false,
+      message: `Acceso denegado: se requiere el permiso '${permission}'`,
+    });
+  },
 }));
 
 // Mockeamos Redis para evitar requerir una instancia real en ejecución durante las pruebas
@@ -25,6 +44,7 @@ vi.mock("../../models/audit.model");
 describe("Audit Controller - Integration", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockHasAuditViewPermission = true;
   });
 
   describe("GET /api/audit", () => {
@@ -155,9 +175,55 @@ describe("Audit Controller - Integration", () => {
 
       const response = await request(app).get("/api/audit");
 
-      // No queremos que el servidor "crashee", sino que retorne 500.
+      // No queremos que el servidor "crashee", sino que retorne 500 sin filtrar el objeto error crudo.
       expect(response.status).toBe(500);
       expect(response.body.message).toBe("Database error");
+      expect(response.body).not.toHaveProperty("error");
+    });
+
+    it("debería rechazar operadores NoSQL en query (action[$ne]) con HTTP 400", async () => {
+      const response = await request(app).get("/api/audit?action[$ne]=CREAR");
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+      expect(AuditLog.find).not.toHaveBeenCalled();
+    });
+
+    it("debería rechazar limit fuera de rango (1..100) con HTTP 400", async () => {
+      const response = await request(app).get("/api/audit?limit=500");
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+      expect(AuditLog.find).not.toHaveBeenCalled();
+    });
+
+    it("debería rechazar userId con formato inválido con HTTP 400", async () => {
+      const response = await request(app).get("/api/audit?userId=no-es-objectid");
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+      expect(AuditLog.find).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("GET /api/audit/options", () => {
+    it("debería responder 403 si el usuario desktop no tiene permiso audit.view", async () => {
+      mockHasAuditViewPermission = false;
+
+      const response = await request(app).get("/api/audit/options");
+
+      expect(response.status).toBe(403);
+      expect(response.body.success).toBe(false);
+    });
+
+    it("debería responder 200 con modules y actions si el usuario tiene permiso audit.view", async () => {
+      mockHasAuditViewPermission = true;
+
+      const response = await request(app).get("/api/audit/options");
+
+      expect(response.status).toBe(200);
+      expect(Array.isArray(response.body.modules)).toBe(true);
+      expect(Array.isArray(response.body.actions)).toBe(true);
     });
   });
 });

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { getE2ECredentials } from './helpers/auth'
 
 test.describe('Login Flow', () => {
   test.beforeEach(async ({ page, context }) => {
@@ -12,11 +13,13 @@ test.describe('Login Flow', () => {
   })
 
   test('should login successfully with valid credentials', async ({ page }) => {
+    const { rut, password } = getE2ECredentials()
+
     await page.goto('/')
     await page.waitForLoadState('networkidle')
 
-    await page.fill('#rut', '12345678-5')
-    await page.fill('input[type="password"]', '2716xD!')
+    await page.fill('#rut', rut)
+    await page.fill('input[type="password"]', password)
 
     const loginResponsePromise = page.waitForResponse((resp) =>
       resp.url().includes('/api/auth/login')

@@ -1,7 +1,10 @@
 import ExcelJS from "exceljs";
-import dayjs from "dayjs";
+import mongoose from "mongoose";
+import { dayjs } from "../utils/date.util";
 import Staff from "../models/staff.model";
-import Replacement from "../models/replacement.model";
+import Replacement, {
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import { AppError } from "../errors/app-error";
 import {
   getMonthlyReport,
@@ -31,12 +34,19 @@ export const generateIndividualExcelReport = async (
       data = snapshot.snapshot_data;
     } else {
       data = await getMonthlyReport({ month, year, staffId });
-      await ReportSnapshotModel.create({
-        staffId: staffId,
-        period_id: period._id,
-        snapshot_data: data,
-        generated_at: new Date(),
-      });
+      await ReportSnapshotModel.findOneAndUpdate(
+        {
+          staffId,
+          period_id: period._id,
+        },
+        {
+          $setOnInsert: {
+            snapshot_data: data,
+            generated_at: new Date(),
+          },
+        },
+        { upsert: true },
+      );
     }
   } else {
     data = await getMonthlyReport({ month, year, staffId });
@@ -81,16 +91,15 @@ export const generateIndividualExcelReport = async (
   row1.getCell(1).font = { bold: true, color: { argb: "FF006DFC" }, size: 20 };
   row1.getCell(1).alignment = { vertical: "middle", horizontal: "center" };
 
-  const startD = dayjs()
-    .year(year)
-    .month(month - 1)
+  const startD = dayjs
+    .utc(`${year}-${String(month).padStart(2, "0")}-01`)
     .startOf("month");
-  const endD = dayjs()
-    .year(year)
-    .month(month - 1)
-    .endOf("month");
+  const endD = startD.endOf("month");
 
-  const monthName = new Intl.DateTimeFormat("es-ES", { month: "long" })
+  const monthName = new Intl.DateTimeFormat("es-ES", {
+    month: "long",
+    timeZone: "UTC",
+  })
     .format(startD.toDate())
     .toUpperCase();
 
@@ -111,16 +120,22 @@ export const generateIndividualExcelReport = async (
   // 3. Datos del Funcionario (Filas 3 a 5)
   const boldFont = { bold: true };
 
+  const staffNombre = data.staff.nombre ?? data.staff.firstName ?? "";
+  const staffApellido = data.staff.apellido ?? data.staff.lastName ?? "";
+  const staffRut = data.staff.dv
+    ? `${data.staff.rut}-${data.staff.dv}`
+    : (data.staff.rut ?? "");
+
   sheet.getCell("A3").value = "Sr(a)";
   sheet.getCell("A3").font = boldFont;
-  sheet.getCell("B3").value = `${data.staff.firstName} ${data.staff.lastName}`;
+  sheet.getCell("B3").value = `${staffNombre} ${staffApellido}`.trim();
   sheet.getCell("G3").value = "Desde";
   sheet.getCell("G3").font = boldFont;
   sheet.getCell("H3").value = startD.format("DD/MM/YYYY");
 
   sheet.getCell("A4").value = "Rut";
   sheet.getCell("A4").font = boldFont;
-  sheet.getCell("B4").value = `${data.staff.rut}-${data.staff.dv}`;
+  sheet.getCell("B4").value = staffRut;
   sheet.getCell("G4").value = "Hasta";
   sheet.getCell("G4").font = boldFont;
   sheet.getCell("H4").value = endD.format("DD/MM/YYYY");
@@ -299,24 +314,45 @@ export const generateServiceExcelReport = async ({
   serviceId: string;
   period: any;
 }) => {
-  const startOfMonth = dayjs(
-    `${year}-${String(month).padStart(2, "0")}-01`,
-  ).toDate();
-  const endOfMonth = dayjs(startOfMonth).endOf("month").toDate();
+  const startOfMonth = dayjs
+    .utc(`${year}-${String(month).padStart(2, "0")}-01`)
+    .startOf("month")
+    .toDate();
+  const endOfMonth = dayjs.utc(startOfMonth).endOf("month").toDate();
 
   const ServiceModel = (await import("../models/service.model")).default;
-  const serviceDoc = await ServiceModel.findById(serviceId);
+  const serviceDoc = await ServiceModel.findOne({
+    _id: serviceId,
+    deleted_at: null,
+  });
   if (!serviceDoc) {
     throw new AppError(404, "Servicio no encontrado");
   }
 
-  const assignments = await (
-    await import("../models/turn-assignment.model")
-  ).TurnAssignmentModel.find({
-    service: serviceId,
-    start_date: { $lte: endOfMonth },
-    $or: [{ end_date: { $gte: startOfMonth } }, { end_date: null }],
-  }).distinct("staffId");
+  const { TurnAssignmentModel } = await import(
+    "../models/turn-assignment.model"
+  );
+  const [assignedIds, replacementStaffIds] = await Promise.all([
+    TurnAssignmentModel.find({
+      service: serviceId,
+      start_date: { $lte: endOfMonth },
+      $or: [{ end_date: { $gte: startOfMonth } }, { end_date: null }],
+    }).distinct("staffId"),
+    Replacement.find({
+      servicio: serviceId,
+      fecha_inicio: { $lte: endOfMonth },
+      fecha_termino: { $gte: startOfMonth },
+      status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
+    }).distinct("id_entrante"),
+  ]);
+
+  const staffIdMap = new Map<string, mongoose.Types.ObjectId>();
+  for (const id of [...assignedIds, ...replacementStaffIds]) {
+    if (id) {
+      staffIdMap.set(id.toString(), id as mongoose.Types.ObjectId);
+    }
+  }
+  const assignments = Array.from(staffIdMap.values());
 
   if (assignments.length === 0) {
     throw new AppError(
@@ -359,9 +395,12 @@ export const generateServiceExcelReport = async ({
   row1.getCell(1).font = { bold: true, color: { argb: "FF006DFC" }, size: 22 };
   row1.getCell(1).alignment = { vertical: "middle", horizontal: "center" };
 
-  const startD = dayjs(startOfMonth);
-  const endD = dayjs(endOfMonth);
-  const monthName = new Intl.DateTimeFormat("es-ES", { month: "long" })
+  const startD = dayjs.utc(startOfMonth);
+  const endD = dayjs.utc(endOfMonth);
+  const monthName = new Intl.DateTimeFormat("es-ES", {
+    month: "long",
+    timeZone: "UTC",
+  })
     .format(startD.toDate())
     .toUpperCase();
 
@@ -464,7 +503,7 @@ export const generateServiceExcelReport = async ({
       missingStaffIds.includes(u._id.toString()),
     );
     const TurnSigla = (await import("../models/turn-sigla.model")).TurnSigla;
-    const siglasDocs = await TurnSigla.find({});
+    const siglasDocs = await TurnSigla.find({ deleted_at: null });
     const siglaMap = new Map();
     siglasDocs.forEach((s) => {
       const metrics = calculateDayNightMetrics(s.turno_entrada, s.turno_salida);
@@ -491,6 +530,7 @@ export const generateServiceExcelReport = async ({
       id_entrante: { $in: missingStaffIds },
       fecha_inicio: { $lte: endOfMonth },
       fecha_termino: { $gte: startOfMonth },
+      status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
     }).populate("turn_type_id");
 
     const allServiceIds = new Set<string>();
@@ -507,8 +547,8 @@ export const generateServiceExcelReport = async ({
     const serviceNameMap = new Map<string, string>();
     servicesInDb.forEach((s) => serviceNameMap.set(s._id.toString(), s.nombre));
 
-    const startDate = dayjs(startOfMonth);
-    const endDate = dayjs(endOfMonth);
+    const startDate = dayjs.utc(startOfMonth);
+    const endDate = dayjs.utc(endOfMonth);
     const daysInMonth = endDate.date();
 
     const ReportSnapshotModel = isClosed
@@ -559,12 +599,19 @@ export const generateServiceExcelReport = async ({
         dataMap.set(staffIdStr, data);
 
         if (ReportSnapshotModel && isClosed) {
-          await ReportSnapshotModel.create({
-            staffId: staff._id,
-            period_id: period._id,
-            snapshot_data: data as Record<string, unknown>,
-            generated_at: new Date(),
-          });
+          await ReportSnapshotModel.findOneAndUpdate(
+            {
+              staffId: staff._id,
+              period_id: period._id,
+            },
+            {
+              $setOnInsert: {
+                snapshot_data: data as Record<string, unknown>,
+                generated_at: new Date(),
+              },
+            },
+            { upsert: true },
+          );
         }
       }
     }
@@ -572,14 +619,16 @@ export const generateServiceExcelReport = async ({
 
   // Ordenar por Nombre Alfabéticamente
   staffIdsStr.sort((idA: string, idB: string) => {
-    const nameA = dataMap.get(idA)?.staff?.firstName || "";
-    const nameB = dataMap.get(idB)?.staff?.firstName || "";
+    const staffA = dataMap.get(idA)?.staff;
+    const staffB = dataMap.get(idB)?.staff;
+    const nameA = staffA?.nombre ?? staffA?.firstName ?? "";
+    const nameB = staffB?.nombre ?? staffB?.firstName ?? "";
     return nameA.localeCompare(nameB, "es");
   });
 
   // Escribir Filas (desde la fila 9)
   let currentRow = 9;
-  const daysInMonthTotal = dayjs(endOfMonth).date();
+  const daysInMonthTotal = dayjs.utc(endOfMonth).date();
 
   for (const id of staffIdsStr) {
     const data = dataMap.get(id);
@@ -602,8 +651,8 @@ export const generateServiceExcelReport = async ({
       daysInMonthTotal - (data.totals.daysWorked + data.totals.freeDays);
 
     row.getCell(1).value = data.staff.rut;
-    row.getCell(2).value = data.staff.firstName;
-    row.getCell(3).value = data.staff.lastName;
+    row.getCell(2).value = data.staff.nombre ?? data.staff.firstName ?? "";
+    row.getCell(3).value = data.staff.apellido ?? data.staff.lastName ?? "";
     row.getCell(4).value = data.staff.cargo;
     row.getCell(5).value = tipoContrato;
     row.getCell(6).value = data.totals.dayHours;

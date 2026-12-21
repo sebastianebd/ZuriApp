@@ -1,14 +1,20 @@
 import { Queue, Worker, Job } from "bullmq";
-import dayjs from "dayjs";
+import mongoose from "mongoose";
+import * as Sentry from "@sentry/node";
+import env from "../config/env.config";
 import logger from "../config/logger.config";
 import { getMonthlyReport } from "../services/report.service";
 import ReportSnapshot from "../models/report-snapshot.model";
 import Period from "../models/period.model";
 import Service from "../models/service.model";
+import Replacement, {
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import { TurnAssignmentModel } from "../models/turn-assignment.model";
 import { uploadToS3 } from "../config/s3.client";
 import bullmqConnection from "../config/bullmq-connection";
-import * as Sentry from "@sentry/node";
+import { dayjs, nowInChile } from "../utils/date.util";
+import { escapeHtml } from "../utils/html.util";
 
 export const REPORT_CLOSURE_QUEUE = "report-closure-queue";
 
@@ -26,33 +32,65 @@ export const reportClosureQueue = new Queue(REPORT_CLOSURE_QUEUE, {
   },
 });
 
+export interface ServicePDFUserItem {
+  staff?: {
+    rut?: string;
+    nombre?: string;
+    apellido?: string;
+    cargo?: string;
+    firstName?: string;
+    lastName?: string;
+  };
+  totals?: {
+    hours?: number;
+    dayHours?: number;
+    nightHours?: number;
+  };
+}
+
 /**
  * Genera un PDF simple como HTML para la cartola de servicio.
- * ponytail: html-pdf-node genera el PDF a partir de HTML string, sin template engine.
+ * Exportado para verificación unitaria de escape HTML y cierre seguro de Puppeteer.
  */
-async function generateServicePDF(
-  serviceId: string,
+export async function generateServicePDF(
+  _serviceId: string,
   serviceName: string,
   month: number,
   year: number,
-  usersData: any[],
+  usersData: ServicePDFUserItem[],
 ): Promise<Buffer> {
-  // ponytail: HTML inline en lugar de un template engine externo.
-  // Techo conocido: para >500 usuarios el HTML puede ser grande; si ocurre OOM,
-  // upgrade path = usar pdf con paginación o Puppeteer stream.
   const rows = usersData
-    .map(
-      (u) =>
-        `<tr>
-      <td>${u.user?.rut ?? ""}</td>
-      <td>${u.user?.nombre ?? ""} ${u.user?.apellido ?? ""}</td>
-      <td>${u.user?.cargo ?? ""}</td>
-      <td style="text-align:center">${(u.totals?.hours ?? 0).toFixed(2)}</td>
-      <td style="text-align:center">${(u.totals?.dayHours ?? 0).toFixed(2)}</td>
-      <td style="text-align:center">${(u.totals?.nightHours ?? 0).toFixed(2)}</td>
-    </tr>`,
-    )
+    .map((u) => {
+      const rut = escapeHtml(u.staff?.rut ?? "");
+      const nombre = escapeHtml(u.staff?.nombre ?? u.staff?.firstName ?? "");
+      const apellido = escapeHtml(
+        u.staff?.apellido ?? u.staff?.lastName ?? "",
+      );
+      const cargo = escapeHtml(u.staff?.cargo ?? "");
+      const hours = Number(u.totals?.hours ?? 0).toFixed(2);
+      const dayHours = Number(u.totals?.dayHours ?? 0).toFixed(2);
+      const nightHours = Number(u.totals?.nightHours ?? 0).toFixed(2);
+
+      return `<tr>
+      <td>${rut}</td>
+      <td>${nombre} ${apellido}</td>
+      <td>${cargo}</td>
+      <td style="text-align:center">${hours}</td>
+      <td style="text-align:center">${dayHours}</td>
+      <td style="text-align:center">${nightHours}</td>
+    </tr>`;
+    })
     .join("");
+
+  const safeServiceName = escapeHtml(serviceName);
+  const periodLabel = escapeHtml(
+    dayjs
+      .utc(`${year}-${String(month).padStart(2, "0")}-01`)
+      .format("MMMM YYYY"),
+  );
+  const generatedLabel = escapeHtml(
+    nowInChile().format("DD/MM/YYYY HH:mm"),
+  );
 
   const html = `
     <!DOCTYPE html>
@@ -72,8 +110,8 @@ async function generateServicePDF(
     </head>
     <body>
       <h1>🏥 Hospital Base San José de Osorno</h1>
-      <h2>Cartola Oficial de Servicio — ${serviceName}</h2>
-      <p>Período: ${dayjs(`${year}-${String(month).padStart(2, "0")}-01`).format("MMMM YYYY")} | Generado: ${dayjs().format("DD/MM/YYYY HH:mm")}</p>
+      <h2>Cartola Oficial de Servicio — ${safeServiceName}</h2>
+      <p>Período: ${periodLabel} | Generado: ${generatedLabel}</p>
       <table>
         <thead>
           <tr>
@@ -90,29 +128,34 @@ async function generateServicePDF(
     </html>
   `;
 
-  // Reemplazamos html-pdf-node por puppeteer puro para tener control total del ejecutable
   const puppeteer = await import("puppeteer");
-  const browser = await puppeteer.launch({
-    executablePath:
-      process.env.PUPPETEER_EXECUTABLE_PATH || "/usr/bin/chromium-browser",
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-dev-shm-usage",
-    ],
-  });
+  let browser: Awaited<ReturnType<typeof puppeteer.launch>> | undefined;
+  try {
+    browser = await puppeteer.launch({
+      executablePath:
+        env.PUPPETEER_EXECUTABLE_PATH || "/usr/bin/chromium-browser",
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+      ],
+    });
 
-  const page = await browser.newPage();
-  await page.setContent(html, { waitUntil: "domcontentloaded" });
-  const pdfBuffer = await page.pdf({ format: "a4", landscape: false });
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const pdfBuffer = await page.pdf({ format: "a4", landscape: false });
 
-  await browser.close();
-  // page.pdf returns a Uint8Array in newer puppeteer, convert to Buffer
-  return Buffer.from(pdfBuffer);
+    // page.pdf returns a Uint8Array in newer puppeteer, convert to Buffer
+    return Buffer.from(pdfBuffer);
+  } finally {
+    await browser?.close();
+  }
 }
 
 // 2. Definición del Worker de Cierre Mensual (Consumer)
 export const setupReportClosureWorker = () => {
+  if (env.isTest) return null;
+
   const worker = new Worker(
     REPORT_CLOSURE_QUEUE,
     async (job: Job) => {
@@ -133,29 +176,43 @@ export const setupReportClosureWorker = () => {
         return;
       }
 
-      // 2. Obtener todos los servicios activos
-      const services = await Service.find({ activo: true });
+      // 2. Obtener todos los servicios activos y no eliminados
+      const services = await Service.find({ activo: true, deleted_at: null });
       logger.info(`[ReportWorker] Procesando ${services.length} servicios`);
 
       const pdfUrls = new Map<string, string>();
+      const startOfMonth = dayjs
+        .utc(`${year}-${String(month).padStart(2, "0")}-01`)
+        .startOf("month")
+        .toDate();
+      const endOfMonth = dayjs.utc(startOfMonth).endOf("month").toDate();
 
       // 3. Procesar servicios de a 1 (secuencial — protección de RAM)
-      // ponytail: for...of garantiza ejecución secuencial sin saturar memoria.
-      // Techo conocido: con 100+ servicios puede tardar varios minutos.
-      // Upgrade path: paralelizar en grupos de 5 con Promise.all si el hardware lo permite.
       for (const service of services) {
         const serviceId = service._id.toString();
-        const startOfMonth = dayjs(
-          `${year}-${String(month).padStart(2, "0")}-01`,
-        ).toDate();
-        const endOfMonth = dayjs(startOfMonth).endOf("month").toDate();
 
-        // Obtener todos los usuarios con turnos en este servicio/mes
-        const staffIds = await TurnAssignmentModel.find({
-          service: service._id,
-          start_date: { $lte: endOfMonth },
-          $or: [{ end_date: { $gte: startOfMonth } }, { end_date: null }],
-        }).distinct("staffId");
+        // Obtener funcionarios de planta (TurnAssignment) y HONORARIO/reemplazos vigentes
+        const [assignedIds, replacementIds] = await Promise.all([
+          TurnAssignmentModel.find({
+            service: service._id,
+            start_date: { $lte: endOfMonth },
+            $or: [{ end_date: { $gte: startOfMonth } }, { end_date: null }],
+          }).distinct("staffId"),
+          Replacement.find({
+            servicio: service._id,
+            fecha_inicio: { $lte: endOfMonth },
+            fecha_termino: { $gte: startOfMonth },
+            status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
+          }).distinct("id_entrante"),
+        ]);
+
+        const staffIdMap = new Map<string, mongoose.Types.ObjectId>();
+        for (const id of [...assignedIds, ...replacementIds]) {
+          if (id) {
+            staffIdMap.set(id.toString(), id as mongoose.Types.ObjectId);
+          }
+        }
+        const staffIds = Array.from(staffIdMap.values());
 
         if (staffIds.length === 0) {
           logger.info(
@@ -164,34 +221,43 @@ export const setupReportClosureWorker = () => {
           continue;
         }
 
-        const usersData: any[] = [];
+        const usersData: ServicePDFUserItem[] = [];
 
-        // 4. Calcular y guardar Snapshot por usuario
+        // 4. Calcular y guardar Snapshot por usuario (upsert atómico)
         for (const staffId of staffIds) {
           const staffIdStr = staffId.toString();
           try {
-            // Reutilizar snapshot existente si ya fue creado
             const existing = await ReportSnapshot.findOne({
-              staffId: staffId,
+              staffId,
               period_id: period._id,
             });
 
-            let data: any;
+            let data: ServicePDFUserItem;
             if (existing) {
-              data = existing.snapshot_data;
+              data = existing.snapshot_data as unknown as ServicePDFUserItem;
             } else {
-              data = await getMonthlyReport({ month, year, staffId: staffIdStr });
-              await ReportSnapshot.create({
-                staffId: staffId,
-                period_id: period._id,
-                snapshot_data: data as Record<string, unknown>,
-                generated_at: new Date(),
+              const computed = await getMonthlyReport({
+                month,
+                year,
+                staffId: staffIdStr,
               });
+              await ReportSnapshot.findOneAndUpdate(
+                { staffId, period_id: period._id },
+                {
+                  $setOnInsert: {
+                    snapshot_data: computed as Record<string, unknown>,
+                    generated_at: new Date(),
+                  },
+                },
+                { upsert: true },
+              );
+              data = computed as unknown as ServicePDFUserItem;
             }
             usersData.push(data);
-          } catch (err: any) {
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : String(err);
             logger.warn(
-              `[ReportWorker] Error procesando usuario ${staffIdStr} en ${service.nombre}: ${err.message}`,
+              `[ReportWorker] Error procesando usuario ${staffIdStr} en ${service.nombre}: ${message}`,
             );
           }
         }
@@ -206,7 +272,7 @@ export const setupReportClosureWorker = () => {
             usersData,
           );
 
-          // 6. Subir PDF a S3/MinIO
+          // 6. Subir PDF a S3 / RustFS
           const s3Key = `reportes/${year}/${String(month).padStart(2, "0")}/${serviceId}.pdf`;
           await uploadToS3(s3Key, pdfBuffer, "application/pdf");
           pdfUrls.set(serviceId, s3Key);
@@ -214,9 +280,11 @@ export const setupReportClosureWorker = () => {
           logger.info(
             `[ReportWorker] ✅ Servicio ${service.nombre}: PDF generado y subido → ${s3Key}`,
           );
-        } catch (err: any) {
+        } catch (err: unknown) {
+          const message =
+            err instanceof Error ? err.message : JSON.stringify(err);
           logger.error(
-            `[ReportWorker] ❌ Error generando PDF para ${service.nombre}: ${err.message || err.name || JSON.stringify(err)}`,
+            `[ReportWorker] ❌ Error generando PDF para ${service.nombre}: ${message}`,
           );
           // Continuar con el siguiente servicio — no abortar todo el Job
         }

@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import auditService from "../../services/audit.service";
 import AuditLog from "../../models/audit.model";
+import socketService from "../../services/socket.service";
+import { getChileDayRangeUtc } from "../../utils/date.util";
+
+vi.mock("../../services/socket.service", () => ({
+  default: {
+    emitAuditUpdate: vi.fn(),
+  },
+}));
 
 // Mock del modelo AuditLog:
 // Necesitamos simular tanto los métodos estáticos (find, countDocuments) como los de instancia (save).
@@ -186,6 +194,29 @@ describe("Audit Service - logAction", () => {
       auditService.logAction("CREATE", "Test", mockUser, "Test action"),
     ).resolves.toBeUndefined();
   });
+
+  it("debería delegar la emisión de audit:update a socketService.emitAuditUpdate", async () => {
+    const mockUser = {
+      id: "user123",
+      name: "Juan Pérez",
+    };
+
+    await auditService.logAction(
+      "CREATE",
+      "STAFF",
+      mockUser,
+      "Creó funcionario",
+      { id: "st-1" },
+      "st-1",
+    );
+
+    expect(socketService.emitAuditUpdate).toHaveBeenCalledWith({
+      action: "CREATE",
+      module: "STAFF",
+      account: "Juan Pérez",
+      description: "Creó funcionario",
+    });
+  });
 });
 
 describe("Audit Service - getLogs", () => {
@@ -265,9 +296,41 @@ describe("Audit Service - getLogs", () => {
       endDate: "2024-12-31",
     });
 
+    const expectedStart = getChileDayRangeUtc("2024-01-01").start;
+    const expectedEnd = getChileDayRangeUtc("2024-12-31").end;
+
     expect(AuditLog.find).toHaveBeenCalledWith(
       expect.objectContaining({
-        created_at: expect.any(Object),
+        created_at: {
+          $gte: expectedStart,
+          $lte: expectedEnd,
+        },
+      }),
+    );
+  });
+
+  it("debería aplicar rango de día Chile (America/Santiago) en horario de invierno", async () => {
+    (AuditLog.find as any).mockReturnValue({
+      sort: vi.fn().mockReturnThis(),
+      skip: vi.fn().mockReturnThis(),
+      limit: vi.fn().mockReturnThis(),
+      populate: vi.fn().mockReturnThis(),
+      lean: vi.fn().mockResolvedValue([]),
+    });
+    (AuditLog.countDocuments as any).mockResolvedValue(0);
+
+    await auditService.getLogs({
+      startDate: "2024-07-15",
+      endDate: "2024-07-15",
+    });
+
+    const { start, end } = getChileDayRangeUtc("2024-07-15");
+    expect(AuditLog.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        created_at: {
+          $gte: start,
+          $lte: end,
+        },
       }),
     );
   });

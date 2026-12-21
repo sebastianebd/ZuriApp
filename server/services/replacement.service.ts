@@ -1,39 +1,102 @@
-import Replacement, { IReplacement } from "../models/replacement.model";
+import Replacement, {
+  IReplacement,
+  REPLACEMENT_STATUS,
+  EXCLUDED_REPLACEMENT_STATUSES,
+} from "../models/replacement.model";
 import mongoose from "mongoose";
+import * as Sentry from "@sentry/node";
 import { escapeRegex } from "../utils/regex";
 import { get, set, delPattern } from "../config/redis.config";
 import socketService from "../services/socket.service";
+import notificationService from "../services/notification.service";
+import logger from "../config/logger.config";
+import { dayjs, todayUtcDate } from "../utils/date.util";
+
+const formatShiftCalendarDateUtc = (date: Date | string | undefined): string => {
+  if (!date) return "";
+  const parsed = new Date(date);
+  if (Number.isNaN(parsed.getTime())) return String(date);
+  return parsed.toLocaleDateString("es-CL", { timeZone: "UTC" });
+};
+
+/**
+ * Notifica al funcionario entrante sobre modificaciones, finalización o anulación de su turno.
+ * Garantiza emisión in-app (turn:update + portal:notification) siempre y Web Push respetando shiftChanges.
+ * Privacidad PWA: jamás expone datos del saliente ni motivo.
+ */
+const notifyReplacementShiftChange = (
+  replacement: IReplacement | null,
+  action: "updated" | "finalized" | "annulled",
+): void => {
+  if (!replacement || !replacement.id_entrante) return;
+
+  const entranteId = replacement.id_entrante.toString();
+  const replacementId = replacement._id.toString();
+  const turnoLabel = replacement.tipo_turno || "asignado";
+  const startStr = formatShiftCalendarDateUtc(replacement.fecha_inicio);
+  const endStr = formatShiftCalendarDateUtc(replacement.fecha_termino);
+  const rangePart = startStr && endStr ? ` (${startStr} al ${endStr})` : "";
+
+  let title = "Cambio en tu turno asignado";
+  let body = `Se actualizó tu turno ${turnoLabel}${rangePart}. Revisa tu calendario.`;
+
+  if (action === "finalized") {
+    title = "Turno finalizado";
+    body = `Tu turno ${turnoLabel}${rangePart} ha sido finalizado. Revisa tu calendario.`;
+  } else if (action === "annulled") {
+    title = "Turno anulado";
+    body = `Tu turno ${turnoLabel}${rangePart} ha sido anulado.`;
+  }
+
+  socketService.emitTurnUpdate(entranteId);
+  socketService.emitPortalNotification(entranteId, {
+    id: `shift-${action}-${replacementId}-${Date.now()}`,
+    type: "shift_cancelled",
+    title,
+    message: body,
+    date: new Date().toISOString(),
+  });
+
+  void notificationService
+    .sendWebPush(entranteId, {
+      title,
+      body,
+      tag: `shift-${action}-${replacementId}`,
+      data: {
+        url: "/portal/shifts",
+        type: "shift_cancelled",
+      },
+    })
+    .catch((err: unknown) => {
+      logger.error(
+        `[ReplacementService] Error enviando Web Push shift_cancelled (${action}) a staff ${entranteId}: ${err}`,
+      );
+      Sentry.captureException(err);
+    });
+};
 
 // --- Helpers de Estado ---
 // Determinamos el estado inicial basado puramente en fecha vs ahora.
 // Esto mejora la UX al mostrar inmediatamente si un turno es "futuro" o "activo".
 const determineStatus = (fecha_inicio: Date | string): string => {
-  const now = new Date();
-  const fechaActualUTC = new Date(
-    Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()),
-  );
-
-  const inicio = new Date(fecha_inicio);
+  const fechaActualUTC = todayUtcDate();
+  const inicio = dayjs.utc(fecha_inicio).startOf("day").toDate();
 
   if (inicio.getTime() <= fechaActualUTC.getTime()) {
-    return "EN CURSO";
+    return REPLACEMENT_STATUS.EN_CURSO;
   }
 
-  return "PENDIENTE";
+  return REPLACEMENT_STATUS.PENDIENTE;
 };
 
 const determineStatusCorte = (fecha_corte: Date | string): string => {
-  const now = new Date();
-  const fechaActualUTC = new Date(
-    Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()),
-  );
-
-  const fechaCorte = new Date(fecha_corte);
+  const fechaActualUTC = todayUtcDate();
+  const fechaCorte = dayjs.utc(fecha_corte).startOf("day").toDate();
 
   if (fechaCorte.getTime() < fechaActualUTC.getTime()) {
-    return "INTERRUMPIDO";
+    return REPLACEMENT_STATUS.INTERRUMPIDO;
   }
-  return "EN CURSO";
+  return REPLACEMENT_STATUS.EN_CURSO;
 };
 
 async function registrar(data: Partial<IReplacement>) {
@@ -70,6 +133,17 @@ async function registrar(data: Partial<IReplacement>) {
 
   const saved = await nuevoReemplazo.save();
   await delPattern("replacements:*");
+  if (saved.servicio) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    await dashboardService.invalidateDashboardCache(saved.servicio.toString());
+    const staffId = saved.id_entrante?.toString();
+    if (staffId) {
+      const alertService = (await import("./alert.service")).default;
+      alertService
+        .evaluateForStaff(staffId, saved.servicio.toString(), saved.fecha_inicio)
+        .catch((err) => logger.error("Error evaluating alerts:", err));
+    }
+  }
   if (saved.id_entrante) {
     socketService.emitTurnUpdate(saved.id_entrante.toString());
   }
@@ -78,10 +152,11 @@ async function registrar(data: Partial<IReplacement>) {
 
 async function obtenerActivos() {
   return await Replacement.find({
-    status: { $in: ["EN CURSO", "PENDIENTE"] },
+    status: { $in: [REPLACEMENT_STATUS.EN_CURSO, REPLACEMENT_STATUS.PENDIENTE] },
   })
     .populate("creado_por", "firstName lastName")
-    .populate("id_entrante", "positionId");
+    .populate("id_entrante", "positionId")
+    .lean();
 }
 
 async function obtenerActivosPaginado(options: {
@@ -91,13 +166,27 @@ async function obtenerActivosPaginado(options: {
   fechaFin?: string;
   rutSaliente?: string;
   rutEntrante?: string;
+  status?: string;
+  motivo?: string;
   page: number;
   limit: number;
 }) {
-  const { search, servicio, fechaInicio, fechaFin, rutSaliente, rutEntrante, page, limit } = options;
-  const query: any = {
-    status: { $in: ["EN CURSO", "PENDIENTE"] },
-  };
+  const { search, servicio, fechaInicio, fechaFin, rutSaliente, rutEntrante, status, motivo, page, limit } = options;
+  const query: any = {};
+
+  if (status && status !== "all" && status !== "TODOS") {
+    if (status === "active" || status === "ACTIVOS") {
+      query.status = { $in: ["EN CURSO", "PENDIENTE", "CONFIRMADO"] };
+    } else if (status === "completed" || status === "FINALIZADOS") {
+      query.status = { $in: ["FINALIZADO", "INTERRUMPIDO"] };
+    } else if (status === "cancelled" || status === "ANULADOS") {
+      query.status = { $in: ["CANCELADO", "ANULADO", "RECHAZADO"] };
+    } else {
+      query.status = status.toUpperCase();
+    }
+  } else if (!status) {
+    query.status = { $in: ["EN CURSO", "PENDIENTE", "CONFIRMADO"] };
+  }
 
   if (servicio && servicio.trim().length > 0) {
     query.servicio = servicio;
@@ -141,7 +230,7 @@ async function obtenerActivosPaginado(options: {
   // Utilizamos Regex con escape seguro para búsqueda parcial case-insensitive en múltiples campos.
   // Nota: Para alto volumen, considerar índice de texto en MongoDB (Atlas Search).
   if (search && search.trim().length > 0) {
-    const safeTerm = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const safeTerm = escapeRegex(search.trim());
     const regex = new RegExp(safeTerm, "i");
 
     query.$or = [
@@ -154,7 +243,11 @@ async function obtenerActivosPaginado(options: {
     ];
   }
 
-  const cacheKey = `replacements:active:v2:p${page}:l${limit}:s${search || "none"}:serv${servicio || "none"}:fi${fechaInicio || "none"}:ff${fechaFin || "none"}:rs${rutSaliente || "none"}:re${rutEntrante || "none"}`;
+  if (motivo && motivo.trim().length > 0) {
+    query.motivo = motivo.trim();
+  }
+
+  const cacheKey = `replacements:active:v2:p${page}:l${limit}:s${search || "none"}:serv${servicio || "none"}:fi${fechaInicio || "none"}:ff${fechaFin || "none"}:rs${rutSaliente || "none"}:re${rutEntrante || "none"}:st${status || "active"}:m${motivo || "none"}`;
   const cachedData = await get(cacheKey);
   if (cachedData) return cachedData;
 
@@ -195,7 +288,7 @@ async function obtenerReemplazosGrilla(options: {
 }) {
   const { servicio, fechaInicio, fechaFin } = options;
   const query: any = {
-    status: { $nin: ["ANULADO", "CANCELADO"] },
+    status: { $nin: EXCLUDED_REPLACEMENT_STATUSES },
   };
 
   if (servicio && servicio.trim().length > 0) {
@@ -283,7 +376,7 @@ async function obtenerInactivosPaginados(
   }
 
   const sortedQuery = { ...filtros };
-  const cacheKey = `replacements:history:paginated:${JSON.stringify(sortedQuery)}`;
+  const cacheKey = `replacements:history:paginated:p${pagina}:l${limite}:${JSON.stringify(sortedQuery)}`;
   const cachedData = await get(cacheKey);
   if (cachedData) return cachedData;
 
@@ -341,13 +434,27 @@ async function actualizar(id: string, data: Partial<IReplacement>) {
       });
   }
 
+  const previous = await Replacement.findById(id).select("servicio").lean();
+  const previousService = previous?.servicio?.toString();
+
   const updatedReplacement = await Replacement.findByIdAndUpdate(id, data, {
     new: true,
   });
   await delPattern("replacements:*");
 
+  const newService = updatedReplacement?.servicio?.toString();
+  if (previousService || newService) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    if (previousService && previousService !== newService) {
+      await dashboardService.invalidateDashboardCache(previousService);
+    }
+    if (newService) {
+      await dashboardService.invalidateDashboardCache(newService);
+    }
+  }
+
   if (updatedReplacement && updatedReplacement.id_entrante) {
-    socketService.emitTurnUpdate(updatedReplacement.id_entrante.toString());
+    notifyReplacementShiftChange(updatedReplacement, "updated");
   }
 
   return updatedReplacement;
@@ -359,21 +466,39 @@ async function finalizarReemplazo(id: string, fechaTermino?: string) {
   // The frontend already formats dates with { timeZone: "America/Santiago" }.
   const fecha = fechaTermino ? new Date(fechaTermino) : new Date();
 
-  await Replacement.findByIdAndUpdate(
+  const finalized = await Replacement.findByIdAndUpdate(
     id,
     { status: "FINALIZADO", fecha_termino: fecha },
     { new: true },
   );
   await delPattern("replacements:*");
+  if (finalized && finalized.servicio) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    await dashboardService.invalidateDashboardCache(finalized.servicio.toString());
+  }
   socketService.emitHistoryUpdate("finalize", id);
-  return await Replacement.findById(id);
+  if (finalized && finalized.id_entrante) {
+    notifyReplacementShiftChange(finalized, "finalized");
+  }
+  return finalized;
 }
 
 async function anularReemplazo(id: string) {
-  await Replacement.findByIdAndUpdate(id, { status: "ANULADO" });
+  const annulled = await Replacement.findByIdAndUpdate(
+    id,
+    { status: "ANULADO" },
+    { new: true },
+  );
   await delPattern("replacements:*");
+  if (annulled && annulled.servicio) {
+    const dashboardService = (await import("./dashboard.service")).default;
+    await dashboardService.invalidateDashboardCache(annulled.servicio.toString());
+  }
   socketService.emitHistoryUpdate("annul", id);
-  return await Replacement.findById(id);
+  if (annulled && annulled.id_entrante) {
+    notifyReplacementShiftChange(annulled, "annulled");
+  }
+  return annulled;
 }
 
 async function obtenerHistorialStaff(id: string) {
@@ -383,7 +508,7 @@ async function obtenerHistorialStaff(id: string) {
 
   const data = await Replacement.find({
     $or: [{ id_entrante: id }, { id_saliente: id }],
-  });
+  }).lean();
   await set(cacheKey, data, 300);
   return data;
 }
@@ -400,9 +525,7 @@ export function getCleanBodyForDiff(body: any) {
 }
 
 const getNextDay = (dateString: string | Date) => {
-  const date = new Date(dateString);
-  date.setDate(date.getDate() + 1);
-  return date.toISOString().slice(0, 10);
+  return dayjs.utc(dateString).add(1, "day").format("YYYY-MM-DD");
 };
 
 interface SustitucionPayload {
@@ -473,6 +596,8 @@ async function sustituir(payload: SustitucionPayload) {
         rut_saliente: datos_base_evento.rut_saliente,
         nombre_saliente: datos_base_evento.nombre_saliente,
         apellido_saliente: datos_base_evento.apellido_saliente,
+        motivo: registroA.motivo,
+        observaciones: registroA.observaciones,
         tipo_cargo: datos_base_evento.tipo_cargo,
         tipo_turno: datos_base_evento.tipo_turno,
         servicio: datos_base_evento.servicio,
@@ -495,6 +620,10 @@ async function sustituir(payload: SustitucionPayload) {
 
   if (registroA && registroB) {
     await delPattern("replacements:*");
+    if (registroA.servicio) {
+      const dashboardService = (await import("./dashboard.service")).default;
+      await dashboardService.invalidateDashboardCache(registroA.servicio.toString());
+    }
     socketService.emitHistoryUpdate("substitute", registroA._id);
   }
 

@@ -96,29 +96,36 @@ export function usePublicCalendar() {
     fixedWeekCount: false,
     datesSet: handleDatesSet,
     eventContent: (arg: EventContentArg) => {
-      const color = arg.event.backgroundColor
-      const textShadow = '1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000'
+      const color = arg.event.backgroundColor?.trim()
+      const isSafeColor =
+        typeof color === 'string' &&
+        /^(#[0-9a-fA-F]{3,8}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(0|1|0?\.\d+)\s*\)|[a-zA-Z]{3,20})$/.test(
+          color
+        )
 
-      return {
-        html: `<div class="fc-event-custom-content" style="
-                background-color: ${color};
-                border: 1px solid rgba(0,0,0,0.1);
-                color: white;
-                width: 100%;
-                height: 100%;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-weight: 800;
-                font-size: 1.1em;
-                text-shadow: ${textShadow};
-                border-radius: 6px;
-                box-shadow: inset 0 1px 0 rgba(255,255,255,0.3), 0 2px 4px rgba(0,0,0,0.15);
-                transform: translateY(-1px);
-            ">
-              ${arg.event.title}
-            </div>`
+      const el = document.createElement('div')
+      el.className = 'fc-event-custom-content'
+      if (isSafeColor && color) {
+        el.style.backgroundColor = color
       }
+      el.style.border = '1px solid rgba(0,0,0,0.1)'
+      el.style.color = 'white'
+      el.style.width = '100%'
+      el.style.height = '100%'
+      el.style.display = 'flex'
+      el.style.alignItems = 'center'
+      el.style.justifyContent = 'center'
+      el.style.fontWeight = '800'
+      el.style.fontSize = '1.1em'
+      el.style.textShadow =
+        '1px 1px 0 #000, -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000'
+      el.style.borderRadius = '6px'
+      el.style.boxShadow =
+        'inset 0 1px 0 rgba(255,255,255,0.3), 0 2px 4px rgba(0,0,0,0.15)'
+      el.style.transform = 'translateY(-1px)'
+      el.textContent = arg.event.title ?? ''
+
+      return { domNodes: [el] }
     }
   })
 

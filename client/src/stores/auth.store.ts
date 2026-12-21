@@ -1,9 +1,10 @@
 import { defineStore } from 'pinia'
-import * as AuthService from '../services/auth.service'
 import { useApiPrivate } from '../composables/useApi'
 import { type AuthState, type LoginData } from '../types/auth.types'
 import type { AxiosInstance } from 'axios'
 import socket from '../plugins/socket'
+
+const getAuthService = () => import('../services/auth.service')
 
 
 export const useAuthStore = defineStore('auth', {
@@ -24,6 +25,7 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async refreshToken() {
+      const AuthService = await getAuthService()
       const data = await AuthService.refresh()
       this.accessToken = data.access_token
       return data.access_token
@@ -34,6 +36,7 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async login(payload: LoginData) {
+      const AuthService = await getAuthService()
       const data = await AuthService.login(payload)
       this.accessToken = data.access_token
       await this.getUser()
@@ -50,6 +53,7 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async getUser() {
+      const AuthService = await getAuthService()
       const apiPrivate = this.usePrivateApi()
       const data = await AuthService.getUser(apiPrivate)
       this.IStaff = data
@@ -58,6 +62,7 @@ export const useAuthStore = defineStore('auth', {
 
     async changePassword(currentPassword: string, newPassword: string, confirmPassword: string) {
       try {
+        const AuthService = await getAuthService()
         const apiPrivate = this.usePrivateApi()
         const data = await AuthService.changePassword(apiPrivate, {
           currentPassword,
@@ -75,6 +80,7 @@ export const useAuthStore = defineStore('auth', {
 
     async logout() {
       try {
+        const AuthService = await getAuthService()
         const apiPrivate = this.usePrivateApi()
         await AuthService.logout(apiPrivate)
       } catch (error) {
@@ -90,6 +96,7 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async fetchLoginHistory() {
+      const AuthService = await getAuthService()
       const apiPrivate = this.usePrivateApi()
       const data = await AuthService.getLoginHistory(apiPrivate)
       return data
@@ -117,9 +124,6 @@ export const useAuthStore = defineStore('auth', {
       socket.on('cargo_updated', async (data: { cargoNombre: string; action: string }) => {
         // If the updated cargo matches current IStaff's cargo, refresh permissions
         if (this.IStaff?.role?.code === data.cargoNombre) {
-          console.log(
-            `[AuthStore] Cargo '${data.cargoNombre}' updated. Refreshing IStaff permissions...`
-          )
           await this.getUser()
         }
       })
