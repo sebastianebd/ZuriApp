@@ -7,6 +7,15 @@ import { AppError } from "../errors/app-error";
 import logger from "../config/logger.config";
 import { AUDIT_ACTIONS, AUDIT_MODULES } from "../constants/audit.constants";
 
+function extractStaffId(ref: unknown): string {
+  if (!ref) return "";
+  if (typeof ref === "object" && ref !== null && "_id" in ref) {
+    const id = (ref as { _id?: { toString(): string } })._id;
+    return id ? id.toString() : "";
+  }
+  return String(ref);
+}
+
 /**
  * Servicio para gestionar Excepciones de Turno (Polymorphic: Asignaciones o Reemplazos).
  */
@@ -113,11 +122,9 @@ async function createException(payload: any, currentUser: any) {
     const assignment: any = exception.assignment_id;
 
     if (exception.assignment_model === "TurnAssignment" && assignment.staffId) {
-      targetId = assignment.staffId._id
-        ? assignment.staffId._id.toString()
-        : assignment.staffId.toString();
+      targetId = extractStaffId(assignment.staffId);
     } else if (exception.assignment_model === "Replacement" && assignment.id_entrante) {
-      targetId = assignment.id_entrante.toString();
+      targetId = extractStaffId(assignment.id_entrante);
     }
 
     if (targetId) {
@@ -133,11 +140,9 @@ async function createException(payload: any, currentUser: any) {
     let targetStaffId = "";
     const assignmentObj: any = exception.assignment_id;
     if (exception.assignment_model === "TurnAssignment" && assignmentObj?.staffId) {
-      targetStaffId = assignmentObj.staffId._id
-        ? assignmentObj.staffId._id.toString()
-        : assignmentObj.staffId.toString();
+      targetStaffId = extractStaffId(assignmentObj.staffId);
     } else if (exception.assignment_model === "Replacement" && assignmentObj?.id_entrante) {
-      targetStaffId = assignmentObj.id_entrante.toString();
+      targetStaffId = extractStaffId(assignmentObj.id_entrante);
     }
     if (targetStaffId) {
       const alertService = (await import("./alert.service")).default;
