@@ -9,7 +9,11 @@ vi.mock('../services/replacement.service', () => ({
   actualizarReemplazo: vi.fn(),
   eliminarReemplazo: vi.fn(),
   finalizarReemplazo: vi.fn(),
-  obtenerReemplazosGrilla: vi.fn(),
+  anularReemplazo: vi.fn(),
+  getGridReplacements: vi.fn(),
+  obtenerInactivosPaginados: vi.fn(),
+  procesarSustitucion: vi.fn(),
+  mostrarHistorialUsuario: vi.fn(),
 }))
 
 vi.mock('./auth.store', () => ({
@@ -236,5 +240,216 @@ describe('Replacement Store - Filtro de Estados Anulados/Inactivos (TDD RED)', (
       { page: 3, limit: 100, status: 'active' }
     )
     expect(result.map((r) => r._id)).toEqual(['rep-page-1', 'rep-page-2', 'rep-page-3'])
+  })
+
+  it('fetchActiveReplacementsPaginated cubre estados Loading, Success, Empty y Error', async () => {
+    const store = useReplacementStore()
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce({
+      reemplazos: [
+        {
+          _id: 'rep-10',
+          fecha_inicio: '2026-04-01T00:00:00.000Z',
+          fecha_termino: '2026-04-05T00:00:00.000Z',
+          status: 'EN CURSO',
+        },
+      ],
+      pagination: { currentPage: 2, totalPages: 3, totalItems: 25, itemsPerPage: 10 },
+    } as any)
+
+    const promise = store.fetchActiveReplacementsPaginated({
+      page: 2,
+      fechaInicio: new Date('2026-04-01T00:00:00.000Z'),
+      fechaFin: new Date('2026-04-30T00:00:00.000Z'),
+    })
+    expect(store.cargando).toBe(true)
+    await promise
+
+    expect(store.cargando).toBe(false)
+    expect(store.error).toBeNull()
+    expect(store.hayReemplazos).toBe(true)
+    expect(store.activeReplacements).toHaveLength(1)
+    expect(store.activeReplacements[0].fecha_inicio).toBe('2026-04-01')
+    expect(store.paginationInfo).toEqual({
+      currentPage: 2,
+      totalPages: 3,
+      totalItems: 25,
+      itemsPerPage: 10,
+    })
+    expect(store.totalReemplazos).toBe(25)
+    expect(store.reemplazosFiltrados).toHaveLength(1)
+
+    // Estado Empty (formato legacy array)
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce([] as any)
+    await store.fetchActiveReplacementsPaginated({ page: 1 })
+    expect(store.hayReemplazos).toBe(false)
+    expect(store.activeReplacements).toEqual([])
+
+    // Estado Error
+    vi.mocked(ReplacementService.mostrarReemplazos).mockRejectedValueOnce(new Error('500'))
+    await expect(store.fetchActiveReplacementsPaginated({ page: 1 })).rejects.toThrow('500')
+    expect(store.cargando).toBe(false)
+    expect(store.error).toBe('No se pudieron cargar los reemplazos.')
+
+    consoleSpy.mockRestore()
+  })
+
+  it('fetchAllActiveReplacementsBatched maneja respuesta array simple y checkConflicts retorna [] en error', async () => {
+    const store = useReplacementStore()
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce([{ _id: 'rep-arr' }] as any)
+    const items = await store.fetchAllActiveReplacementsBatched()
+    expect(items).toEqual([{ _id: 'rep-arr' }])
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockRejectedValueOnce(new Error('boom'))
+    const conflicts = await store.checkConflicts({ search: '11.111.111-1' })
+    expect(conflicts).toEqual([])
+    expect(store.error).toBe('No se pudieron verificar conflictos de reemplazo.')
+  })
+
+  it('fetchGridReplacements carga y normaliza fechas, y maneja error', async () => {
+    const store = useReplacementStore()
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    vi.mocked(ReplacementService.getGridReplacements).mockResolvedValueOnce([
+      {
+        _id: 'grid-1',
+        fecha_inicio: '2026-04-01T12:00:00.000Z',
+        fecha_termino: '2026-04-10T12:00:00.000Z',
+      },
+    ] as any)
+
+    await store.fetchGridReplacements({ fechaInicio: '2026-04-01', fechaFin: '2026-04-30' })
+    expect(store.gridReplacements[0].fecha_inicio).toBe('2026-04-01')
+    expect(store.cargando).toBe(false)
+
+    vi.mocked(ReplacementService.getGridReplacements).mockRejectedValueOnce(new Error('grid fail'))
+    await expect(
+      store.fetchGridReplacements({ fechaInicio: '2026-04-01', fechaFin: '2026-04-30' })
+    ).rejects.toThrow('grid fail')
+    expect(store.error).toBe('No se pudieron cargar los reemplazos de la grilla.')
+    consoleSpy.mockRestore()
+  })
+
+  it('fetchFinalizedPaginated actualiza registros y paginación y maneja error', async () => {
+    const store = useReplacementStore()
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    vi.mocked(ReplacementService.obtenerInactivosPaginados).mockResolvedValueOnce({
+      registros: [{ _id: 'fin-1' }],
+      paginaActual: 1,
+      totalPages: 4,
+      totalRegistros: 40,
+      limite: 10,
+    } as any)
+
+    await store.fetchFinalizedPaginated(
+      { fechaInicio: new Date('2026-01-01T00:00:00.000Z'), servicio: 'svc-1' },
+      1
+    )
+    expect(store.finalizedReplacements).toHaveLength(1)
+    expect(store.finalizedPaginationInfo).toEqual({
+      currentPage: 1,
+      totalPages: 4,
+      totalItems: 40,
+      itemsPerPage: 10,
+    })
+
+    vi.mocked(ReplacementService.obtenerInactivosPaginados).mockRejectedValueOnce(new Error('hist fail'))
+    await expect(store.fetchFinalizedPaginated({}, 1)).rejects.toThrow('hist fail')
+    expect(store.error).toBe('No se pudo cargar el historial de reemplazos.')
+    consoleSpy.mockRestore()
+  })
+
+  it('mostrarReemplazos (legacy) maneja formato paginado, array, fallback y error', async () => {
+    const store = useReplacementStore()
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce({
+      reemplazos: [{ _id: 'l-1', fecha_inicio: '2026-04-02T00:00:00.000Z', fecha_termino: '2026-04-03T00:00:00.000Z' }],
+    } as any)
+    await store.mostrarReemplazos()
+    expect(store.reemplazosActivos[0].fecha_inicio).toBe('2026-04-02')
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce([
+      { _id: 'l-2', fecha_inicio: '2026-04-04', fecha_termino: '2026-04-05' },
+    ] as any)
+    await store.mostrarReemplazos()
+    expect(store.reemplazosActivos[0]._id).toBe('l-2')
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValueOnce(null as any)
+    await store.mostrarReemplazos()
+    expect(store.reemplazosActivos).toEqual([])
+
+    vi.mocked(ReplacementService.mostrarReemplazos).mockRejectedValueOnce(new Error('legacy fail'))
+    await expect(store.mostrarReemplazos()).rejects.toThrow('legacy fail')
+    expect(store.error).toBe('No se pudieron cargar los reemplazos.')
+    consoleSpy.mockRestore()
+  })
+
+  it('ejecuta CRUD, corte anticipado, anulación y sustitución refrescando la página actual', async () => {
+    const store = useReplacementStore()
+    store.currentPage = 2
+    vi.mocked(ReplacementService.mostrarReemplazos).mockResolvedValue({
+      reemplazos: [],
+      pagination: { currentPage: 2, totalPages: 2, totalItems: 0, itemsPerPage: 10 },
+    } as any)
+
+    vi.mocked(ReplacementService.crearReemplazo).mockResolvedValueOnce({ _id: 'new-1' } as any)
+    await store.crearReemplazo({ _id: 'new-1' } as any)
+    expect(ReplacementService.crearReemplazo).toHaveBeenCalledTimes(1)
+
+    vi.mocked(ReplacementService.actualizarReemplazo).mockResolvedValueOnce({ _id: 'upd-1' } as any)
+    await store.actualizarReemplazo('upd-1', { _id: 'upd-1' } as any)
+    expect(ReplacementService.actualizarReemplazo).toHaveBeenCalledTimes(1)
+
+    vi.mocked(ReplacementService.finalizarReemplazo).mockResolvedValueOnce({ _id: 'fin-1' } as any)
+    await store.finalizarReemplazo('fin-1', '2026-04-20')
+    expect(ReplacementService.finalizarReemplazo).toHaveBeenCalledWith(expect.anything(), 'fin-1', '2026-04-20')
+
+    vi.mocked(ReplacementService.anularReemplazo).mockResolvedValueOnce({ _id: 'anu-1' } as any)
+    await store.anularReemplazo('anu-1')
+    expect(ReplacementService.anularReemplazo).toHaveBeenCalledWith(expect.anything(), 'anu-1')
+
+    vi.mocked(ReplacementService.procesarSustitucion).mockResolvedValueOnce({ ok: true } as any)
+    await store.procesarSustitucion({ id_registro_a: 'a-1' } as any)
+    expect(ReplacementService.procesarSustitucion).toHaveBeenCalledTimes(1)
+
+    expect(ReplacementService.mostrarReemplazos).toHaveBeenCalledTimes(5)
+
+    vi.mocked(ReplacementService.mostrarHistorialUsuario).mockResolvedValueOnce([{ _id: 'h-1' }] as any)
+    const hist = await store.mostrarHistorialUsuario('u-1')
+    expect(hist).toEqual([{ _id: 'h-1' }])
+  })
+
+  it('setters de filtros, limpiarFiltros y clearState actualizan y reinician el estado', () => {
+    const store = useReplacementStore()
+    store.setFiltroServicio('svc-1')
+    store.setFiltroRutSaliente('11.111.111-1')
+    store.setFiltroRutEntrante('22.222.222-2')
+    store.setFechaInicio('2026-04-01')
+    store.setFechaFin('2026-04-30')
+
+    expect(store.filtroServicio).toBe('svc-1')
+    expect(store.filtroRutSaliente).toBe('11.111.111-1')
+    expect(store.filtroRutEntrante).toBe('22.222.222-2')
+    expect(store.fechaInicio).toBe('2026-04-01')
+    expect(store.fechaFin).toBe('2026-04-30')
+
+    store.currentPageReplacements = [{ _id: 'x' } as any]
+    store.currentPage = 3
+    store.totalPages = 5
+    store.totalItems = 50
+    store.error = 'err'
+
+    store.clearState()
+    expect(store.currentPageReplacements).toEqual([])
+    expect(store.currentPage).toBe(1)
+    expect(store.totalPages).toBe(1)
+    expect(store.totalItems).toBe(0)
+    expect(store.error).toBeNull()
+    expect(store.filtroServicio).toBe('')
+    expect(store.filtroEstado).toBe('active')
   })
 })

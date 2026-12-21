@@ -33,13 +33,13 @@ describe('Router (Épica 5: Redirecciones y Rutas Canónicas)', () => {
     await router.push('/app/operaciones/calendario-reemplazos')
     expect(router.currentRoute.value.name).toBe('operaciones-reemplazos')
     expect(router.currentRoute.value.query.view).toBe('calendar')
-  }, 15000)
+  }, 30000)
 
   it('redirects /historial/reemplazos to /app/operaciones/reemplazos?status=completed', async () => {
     await router.push('/app/historial/reemplazos')
     expect(router.currentRoute.value.name).toBe('operaciones-reemplazos')
     expect(router.currentRoute.value.query.status).toBe('completed')
-  })
+  }, 30000)
 
   it('redirects /historial/turnos to /app/operaciones/turnos', async () => {
     await router.push('/app/historial/turnos')

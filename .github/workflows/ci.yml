@@ -144,6 +144,8 @@ jobs:
           REFRESH_TOKEN_SECRET: test-refresh-secret-key-for-ci
           CLIENT_URL: http://localhost:5173
           DISABLE_CONCURRENT_SESSION: "true"
+          JWT_PORTAL_SECRET: test-portal-secret-key-for-ci
+          REDIS_URL: redis://localhost:6379
 
       - name: Start Frontend Server
         run: |
@@ -191,6 +193,8 @@ jobs:
         env:
           CI: true
           DEBUG: pw:api
+          E2E_RUT: ${{ secrets.E2E_RUT }}
+          E2E_PASSWORD: ${{ secrets.E2E_PASSWORD }}
 
       - name: Upload Playwright Report
         uses: actions/upload-artifact@v4
