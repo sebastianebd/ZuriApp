@@ -1,7 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import replacementService from "../../services/replacement.service";
+import replacementService, { getCleanBodyForDiff } from "../../services/replacement.service";
 import Reemplazo from "../../models/replacement.model";
 import mongoose from "mongoose";
+import * as redisConfig from "../../config/redis.config";
+import socketService from "../../services/socket.service";
+import notificationService from "../../services/notification.service";
+import dashboardService from "../../services/dashboard.service";
+import alertService from "../../services/alert.service";
+import logger from "../../config/logger.config";
+
+const mockSentryCapture = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/node", () => ({
+  captureException: mockSentryCapture,
+}));
 
 // Mock de Dependencias:
 // Mockeamos totalmente el modelo Mongoose 'Reemplazo' y 'TurnType' para que las pruebas unitarias
@@ -446,6 +457,464 @@ describe("Replacement Service - Unit Tests", () => {
 
       getSpy.mockRestore();
       setSpy.mockRestore();
+    });
+  });
+
+  describe("registrar() - caché, alertas y resiliencia", () => {
+    it("invalida caché, emite turn:update y no revierte si falla evaluación de alertas", async () => {
+      const delPatternSpy = vi.spyOn(redisConfig, "delPattern").mockResolvedValue(undefined as never);
+      const cacheSpy = vi.spyOn(dashboardService, "invalidateDashboardCache").mockResolvedValue(undefined);
+      const alertSpy = vi.spyOn(alertService, "evaluateForStaff").mockRejectedValue(new Error("Alert down"));
+      const socketSpy = vi.spyOn(socketService, "emitTurnUpdate").mockImplementation(() => {});
+      const loggerErrSpy = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+      const TurnTypeModel = await import("../../models/turn-type.model");
+      (TurnTypeModel.default.findOne as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+      const serviceId = new mongoose.Types.ObjectId();
+      const savedDoc = {
+        _id: "rep-1",
+        status: "EN CURSO",
+        servicio: serviceId.toString(),
+        id_entrante: "staff-1",
+        fecha_inicio: new Date("2025-01-01"),
+      };
+      (Reemplazo as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (this: Record<string, unknown>, data: Record<string, unknown>) {
+        Object.assign(this, data);
+        this.save = vi.fn().mockResolvedValue(savedDoc);
+      });
+
+      const result = await replacementService.registrar({
+        fecha_inicio: new Date("2025-01-01"),
+        fecha_termino: new Date("2025-01-10"),
+        tipo_turno: "DIURNO",
+        servicio: serviceId,
+        id_entrante: new mongoose.Types.ObjectId("507f1f77bcf86cd799439011"),
+      });
+
+      expect(result).toEqual(savedDoc);
+      expect(delPatternSpy).toHaveBeenCalledWith("replacements:*");
+      expect(cacheSpy).toHaveBeenCalledWith(serviceId.toString());
+      expect(alertSpy).toHaveBeenCalled();
+      expect(socketSpy).toHaveBeenCalledWith("staff-1");
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(loggerErrSpy).toHaveBeenCalledWith("Error evaluating alerts:", expect.any(Error));
+
+      delPatternSpy.mockRestore();
+      cacheSpy.mockRestore();
+      alertSpy.mockRestore();
+      socketSpy.mockRestore();
+      loggerErrSpy.mockRestore();
+    });
+  });
+
+  describe("obtenerActivos() y obtenerPorId()", () => {
+    it("obtenerActivos consulta EN CURSO y PENDIENTE", async () => {
+      const mockChain = {
+        populate: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([{ _id: "1" }]),
+      };
+      (Reemplazo.find as ReturnType<typeof vi.fn>).mockReturnValue(mockChain);
+
+      const res = await replacementService.obtenerActivos();
+      expect(res).toEqual([{ _id: "1" }]);
+      expect(Reemplazo.find).toHaveBeenCalledWith({
+        status: { $in: ["EN CURSO", "PENDIENTE"] },
+      });
+    });
+
+    it("obtenerPorId delega en findById().lean()", async () => {
+      (Reemplazo.findById as ReturnType<typeof vi.fn>).mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ _id: "abc" }),
+      });
+
+      const res = await replacementService.obtenerPorId("abc");
+      expect(res).toEqual({ _id: "abc" });
+    });
+  });
+
+  describe("obtenerActivosPaginado() - filtros, estados y caché", () => {
+    it("retorna desde caché si existe", async () => {
+      const cached = { reemplazos: [{ _id: "cached" }], pagination: { currentPage: 1 } };
+      const getSpy = vi.spyOn(redisConfig, "get").mockResolvedValue(cached);
+
+      const res = await replacementService.obtenerActivosPaginado({ page: 1, limit: 10 });
+      expect(res).toEqual(cached);
+      expect(Reemplazo.find).not.toHaveBeenCalled();
+
+      getSpy.mockRestore();
+    });
+
+    it.each([
+      ["active", { $in: ["EN CURSO", "PENDIENTE", "CONFIRMADO"] }],
+      ["completed", { $in: ["FINALIZADO", "INTERRUMPIDO"] }],
+      ["cancelled", { $in: ["CANCELADO", "ANULADO", "RECHAZADO"] }],
+      ["pendiente", "PENDIENTE"],
+    ])("aplica filtro de status=%s", async (status, expected) => {
+      const getSpy = vi.spyOn(redisConfig, "get").mockResolvedValue(null);
+      const setSpy = vi.spyOn(redisConfig, "set").mockResolvedValue(undefined as never);
+      (Reemplazo.find as ReturnType<typeof vi.fn>).mockReturnValue({
+        populate: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([]),
+      });
+      (Reemplazo.countDocuments as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+
+      await replacementService.obtenerActivosPaginado({
+        status,
+        fechaInicio: "2026-01-01",
+        fechaFin: "2026-01-31",
+        rutSaliente: "12.345.678-9",
+        rutEntrante: "98.765.432-1",
+        motivo: "Licencia Médica",
+        page: 1,
+        limit: 10,
+      });
+
+      expect(Reemplazo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: expected,
+          motivo: "Licencia Médica",
+          rut_saliente: expect.any(RegExp),
+          rut_entrante: expect.any(RegExp),
+          $and: [{ fecha_inicio: { $gte: "2026-01-01" } }, { fecha_termino: { $lte: "2026-01-31" } }],
+        }),
+      );
+
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    });
+  });
+
+  describe("obtenerReemplazosGrilla()", () => {
+    it("retorna caché si existe y sino consulta BD excluyendo estados anulados", async () => {
+      const getSpy = vi.spyOn(redisConfig, "get").mockResolvedValueOnce([{ _id: "c1" }]).mockResolvedValueOnce(null);
+      const setSpy = vi.spyOn(redisConfig, "set").mockResolvedValue(undefined as never);
+
+      const cached = await replacementService.obtenerReemplazosGrilla({
+        servicio: "UCI",
+        fechaInicio: "2026-01-01",
+        fechaFin: "2026-01-31",
+      });
+      expect(cached).toEqual([{ _id: "c1" }]);
+
+      (Reemplazo.find as ReturnType<typeof vi.fn>).mockReturnValue({
+        populate: vi.fn().mockReturnThis(),
+        lean: vi.fn().mockResolvedValue([{ _id: "db1" }]),
+      });
+
+      const fresh = await replacementService.obtenerReemplazosGrilla({
+        servicio: "UCI",
+        fechaInicio: "2026-01-01",
+        fechaFin: "2026-01-31",
+      });
+      expect(fresh).toEqual([{ _id: "db1" }]);
+      expect(setSpy).toHaveBeenCalled();
+
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    });
+  });
+
+  describe("obtenerInactivosPaginados() - filtros y caché", () => {
+    it("retorna caché si existe y aplica filtros de servicio/rut/fechas cuando no hay caché", async () => {
+      const getSpy = vi
+        .spyOn(redisConfig, "get")
+        .mockResolvedValueOnce({ registros: [{ _id: "c" }] })
+        .mockResolvedValueOnce(null);
+      const setSpy = vi.spyOn(redisConfig, "set").mockResolvedValue(undefined as never);
+
+      const cached = await replacementService.obtenerInactivosPaginados({}, 1, 10);
+      expect(cached).toEqual({ registros: [{ _id: "c" }] });
+
+      (Reemplazo.find as ReturnType<typeof vi.fn>).mockReturnValue({
+        populate: vi.fn().mockReturnThis(),
+        sort: vi.fn().mockReturnThis(),
+        skip: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([]),
+      });
+      (Reemplazo.countDocuments as ReturnType<typeof vi.fn>).mockResolvedValue(0);
+
+      await replacementService.obtenerInactivosPaginados(
+        {
+          servicio: "UCI",
+          rutSaliente: "12345678-9",
+          rutEntrante: "98765432-1",
+          fechaInicio: "2026-01-01",
+          fechaFin: "2026-01-31",
+        },
+        1,
+        10,
+      );
+
+      expect(Reemplazo.find).toHaveBeenCalledWith(
+        expect.objectContaining({
+          servicio: "UCI",
+          rut_saliente: expect.any(Object),
+          rut_entrante: expect.any(Object),
+          $and: [{ fecha_inicio: { $gte: "2026-01-01" } }, { fecha_termino: { $lte: "2026-01-31" } }],
+        }),
+      );
+
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    });
+  });
+
+  describe("actualizar() - TurnType y resiliencia de notificaciones", () => {
+    it("lanza error 400 si tipo_turno no existe o está inactivo", async () => {
+      const TurnTypeModel = await import("../../models/turn-type.model");
+      (TurnTypeModel.default.findOne as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+
+      await expect(
+        replacementService.actualizar("rep-1", { tipo_turno: "INEXISTENTE" }),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it("actualiza tipo_turno válido, invalida ambos servicios si cambia, y no revierte si falla Web Push", async () => {
+      const TurnTypeModel = await import("../../models/turn-type.model");
+      (TurnTypeModel.default.findOne as ReturnType<typeof vi.fn>).mockResolvedValue({
+        _id: "tt-1",
+        toObject: () => ({ secuencia: [{ dia: 1, turno: "D", color: "#000" }] }),
+      });
+
+      const cacheSpy = vi.spyOn(dashboardService, "invalidateDashboardCache").mockResolvedValue(undefined);
+      const delPatternSpy = vi.spyOn(redisConfig, "delPattern").mockResolvedValue(undefined as never);
+      const pushSpy = vi.spyOn(notificationService, "sendWebPush").mockRejectedValue(new Error("Push failed"));
+      mockSentryCapture.mockClear();
+      const loggerErrSpy = vi.spyOn(logger, "error").mockImplementation(() => logger);
+      const emitTurnSpy = vi.spyOn(socketService, "emitTurnUpdate").mockImplementation(() => {});
+      const emitNotifSpy = vi.spyOn(socketService, "emitPortalNotification").mockImplementation(() => {});
+
+      (Reemplazo.findById as ReturnType<typeof vi.fn>).mockReturnValue({
+        select: vi.fn().mockReturnValue({
+          lean: vi.fn().mockResolvedValue({ servicio: "SERV_A" }),
+        }),
+      });
+      const servB = new mongoose.Types.ObjectId();
+      const updatedDoc = {
+        _id: "rep-1",
+        servicio: servB.toString(),
+        id_entrante: "staff-99",
+        tipo_turno: "DIURNO",
+        fecha_inicio: new Date("2026-09-01T00:00:00.000Z"),
+        fecha_termino: new Date("2026-09-10T00:00:00.000Z"),
+      };
+      (Reemplazo.findByIdAndUpdate as ReturnType<typeof vi.fn>).mockResolvedValue(updatedDoc);
+
+      const res = await replacementService.actualizar("rep-1", {
+        tipo_turno: "DIURNO",
+        servicio: servB,
+      });
+
+      expect(res).toEqual(updatedDoc);
+      expect(cacheSpy).toHaveBeenCalledWith("SERV_A");
+      expect(cacheSpy).toHaveBeenCalledWith(servB.toString());
+      expect(emitTurnSpy).toHaveBeenCalledWith("staff-99");
+      expect(emitNotifSpy).toHaveBeenCalledWith(
+        "staff-99",
+        expect.objectContaining({ type: "shift_cancelled", title: "Cambio en tu turno asignado" }),
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pushSpy).toHaveBeenCalled();
+      expect(mockSentryCapture).toHaveBeenCalled();
+      expect(loggerErrSpy).toHaveBeenCalled();
+
+      cacheSpy.mockRestore();
+      delPatternSpy.mockRestore();
+      pushSpy.mockRestore();
+      loggerErrSpy.mockRestore();
+      emitTurnSpy.mockRestore();
+      emitNotifSpy.mockRestore();
+    });
+  });
+
+  describe("finalizarReemplazo() y anularReemplazo() - notificaciones y caché", () => {
+    it("finalizarReemplazo acepta fechaTermino, invalida caché y notifica sin revertir ante fallo Push", async () => {
+      const cacheSpy = vi.spyOn(dashboardService, "invalidateDashboardCache").mockResolvedValue(undefined);
+      const delPatternSpy = vi.spyOn(redisConfig, "delPattern").mockResolvedValue(undefined as never);
+      const pushSpy = vi.spyOn(notificationService, "sendWebPush").mockRejectedValue(new Error("Push down"));
+      const emitNotifSpy = vi.spyOn(socketService, "emitPortalNotification").mockImplementation(() => {});
+      const emitHistorySpy = vi.spyOn(socketService, "emitHistoryUpdate").mockImplementation(() => {});
+      const loggerErrSpy = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+      const finalizedDoc = {
+        _id: "rep-fin",
+        status: "FINALIZADO",
+        servicio: "UCI",
+        id_entrante: "staff-fin",
+        tipo_turno: "NOCTURNO",
+        fecha_inicio: "invalid-date",
+        fecha_termino: undefined,
+      };
+      (Reemplazo.findByIdAndUpdate as ReturnType<typeof vi.fn>).mockResolvedValue(finalizedDoc);
+
+      const res = await replacementService.finalizarReemplazo("rep-fin", "2026-09-20T00:00:00.000Z");
+      expect(res).toEqual(finalizedDoc);
+      expect(cacheSpy).toHaveBeenCalledWith("UCI");
+      expect(emitHistorySpy).toHaveBeenCalledWith("finalize", "rep-fin");
+      expect(emitNotifSpy).toHaveBeenCalledWith(
+        "staff-fin",
+        expect.objectContaining({ title: "Turno finalizado" }),
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pushSpy).toHaveBeenCalled();
+
+      cacheSpy.mockRestore();
+      delPatternSpy.mockRestore();
+      pushSpy.mockRestore();
+      emitNotifSpy.mockRestore();
+      emitHistorySpy.mockRestore();
+      loggerErrSpy.mockRestore();
+    });
+
+    it("anularReemplazo invalida caché y notifica sin revertir ante fallo Push", async () => {
+      const cacheSpy = vi.spyOn(dashboardService, "invalidateDashboardCache").mockResolvedValue(undefined);
+      const delPatternSpy = vi.spyOn(redisConfig, "delPattern").mockResolvedValue(undefined as never);
+      const pushSpy = vi.spyOn(notificationService, "sendWebPush").mockRejectedValue(new Error("Push down"));
+      const emitNotifSpy = vi.spyOn(socketService, "emitPortalNotification").mockImplementation(() => {});
+      const emitHistorySpy = vi.spyOn(socketService, "emitHistoryUpdate").mockImplementation(() => {});
+      const loggerErrSpy = vi.spyOn(logger, "error").mockImplementation(() => logger);
+
+      const annulledDoc = {
+        _id: "rep-an",
+        status: "ANULADO",
+        servicio: "URG",
+        id_entrante: "staff-an",
+        tipo_turno: "DIURNO",
+        fecha_inicio: new Date("2026-09-01T00:00:00.000Z"),
+        fecha_termino: new Date("2026-09-05T00:00:00.000Z"),
+      };
+      (Reemplazo.findByIdAndUpdate as ReturnType<typeof vi.fn>).mockResolvedValue(annulledDoc);
+
+      const res = await replacementService.anularReemplazo("rep-an");
+      expect(res).toEqual(annulledDoc);
+      expect(cacheSpy).toHaveBeenCalledWith("URG");
+      expect(emitHistorySpy).toHaveBeenCalledWith("annul", "rep-an");
+      expect(emitNotifSpy).toHaveBeenCalledWith(
+        "staff-an",
+        expect.objectContaining({ title: "Turno anulado" }),
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pushSpy).toHaveBeenCalled();
+
+      cacheSpy.mockRestore();
+      delPatternSpy.mockRestore();
+      pushSpy.mockRestore();
+      emitNotifSpy.mockRestore();
+      emitHistorySpy.mockRestore();
+      loggerErrSpy.mockRestore();
+    });
+  });
+
+  describe("obtenerHistorialStaff() - caché y getCleanBodyForDiff()", () => {
+    it("retorna historial desde caché si existe", async () => {
+      const getSpy = vi.spyOn(redisConfig, "get").mockResolvedValue([{ _id: "cached-h" }]);
+      const res = await replacementService.obtenerHistorialStaff("u1");
+      expect(res).toEqual([{ _id: "cached-h" }]);
+      getSpy.mockRestore();
+    });
+
+    it("getCleanBodyForDiff filtra solo campos válidos del schema", () => {
+      const schemaRef = Reemplazo as unknown as { schema?: { paths: Record<string, unknown> } };
+      const origSchema = schemaRef.schema;
+      schemaRef.schema = { paths: { servicio: {}, motivo: {} } };
+
+      const clean = getCleanBodyForDiff({ servicio: "UCI", motivo: "LM", evil: "drop" });
+      expect(clean).toEqual({ servicio: "UCI", motivo: "LM" });
+
+      schemaRef.schema = origSchema;
+    });
+  });
+
+  describe("sustituir() - validaciones adicionales", () => {
+    it("lanza error si falta nuevo_entrante.id_entrante", async () => {
+      const sessionMock = {
+        endSession: vi.fn(),
+        withTransaction: vi.fn().mockImplementation((cb: () => Promise<void>) => cb()),
+      };
+      vi.spyOn(mongoose, "startSession").mockResolvedValue(sessionMock as never);
+      (Reemplazo.findByIdAndUpdate as ReturnType<typeof vi.fn>).mockResolvedValue({
+        _id: "old1",
+        status: "INTERRUMPIDO",
+      });
+
+      await expect(
+        replacementService.sustituir({
+          id_registro_a: "old1",
+          fecha_corte_a: "2024-06-15",
+          nuevo_entrante: {
+            id_entrante: "",
+            rut_entrante: "98765432-1",
+            nombre_entrante: "Maria",
+            apellido_entrante: "Lopez",
+          },
+          datos_base_evento: { fecha_termino_original: "2024-12-31" },
+        }),
+      ).rejects.toThrow("nuevo funcionario entrante es requerido");
+    });
+
+    it("invalida caché de servicio y emite history update al sustituir con fecha futura", async () => {
+      const cacheSpy = vi.spyOn(dashboardService, "invalidateDashboardCache").mockResolvedValue(undefined);
+      const delPatternSpy = vi.spyOn(redisConfig, "delPattern").mockResolvedValue(undefined as never);
+      const emitHistorySpy = vi.spyOn(socketService, "emitHistoryUpdate").mockImplementation(() => {});
+
+      const sessionMock = {
+        endSession: vi.fn(),
+        withTransaction: vi.fn().mockImplementation((cb: () => Promise<void>) => cb()),
+      };
+      vi.spyOn(mongoose, "startSession").mockResolvedValue(sessionMock as never);
+
+      const futureDate = new Date();
+      futureDate.setDate(futureDate.getDate() + 10);
+      const futureStr = futureDate.toISOString().split("T")[0];
+
+      (Reemplazo.findByIdAndUpdate as ReturnType<typeof vi.fn>).mockResolvedValue({
+        _id: "old2",
+        status: "EN CURSO",
+        servicio: "UCI",
+        creado_por: "admin1",
+      });
+      (Reemplazo as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (this: Record<string, unknown>, data: Record<string, unknown>) {
+        Object.assign(this, data);
+        this.save = vi.fn().mockResolvedValue({ _id: "new2", status: "PENDIENTE" });
+      });
+
+      const res = await replacementService.sustituir({
+        id_registro_a: "old2",
+        fecha_corte_a: futureStr,
+        nuevo_entrante: {
+          id_entrante: "u2",
+          rut_entrante: "98765432-1",
+          nombre_entrante: "Ana",
+          apellido_entrante: "Diaz",
+        },
+        datos_base_evento: {
+          id_evento_principal: "ev1",
+          id_saliente: "u1",
+          rut_saliente: "11111111-1",
+          nombre_saliente: "Pedro",
+          apellido_saliente: "Gomez",
+          tipo_cargo: "TENS",
+          tipo_turno: "DIURNO",
+          servicio: "UCI",
+          fecha_termino_original: "2027-12-31",
+        },
+      });
+
+      expect(res).toHaveLength(2);
+      expect(cacheSpy).toHaveBeenCalledWith("UCI");
+      expect(emitHistorySpy).toHaveBeenCalledWith("substitute", "old2");
+
+      cacheSpy.mockRestore();
+      delPatternSpy.mockRestore();
+      emitHistorySpy.mockRestore();
     });
   });
 });

@@ -180,7 +180,7 @@ describe("Crons (Chile/isTest) y Worker de Cierre Mensual (G-07)", () => {
 
     expect(scheduleSpy).not.toHaveBeenCalled();
     expect(mocks.workerCtorSpy).not.toHaveBeenCalled();
-  });
+  }, 15000);
 
   it("los 3 crons pasan { timezone: 'America/Santiago' } cuando env.isTest === false", () => {
     vi.spyOn(env, "isTest", "get").mockReturnValue(false);

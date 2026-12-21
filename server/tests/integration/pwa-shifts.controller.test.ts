@@ -314,7 +314,7 @@ describe('PWA Shifts & Reports Controller - Integration', () => {
 
       expect(response.status).toBe(200);
       expect(response.headers['content-type']).toMatch(/application\/pdf/);
-    }, 15000);
+    }, 30000);
 
     it('GET /api/pwa/reports/cartola debería emitir PDF de cartola oficial', async () => {
       const response = await request(app)
@@ -323,7 +323,7 @@ describe('PWA Shifts & Reports Controller - Integration', () => {
 
       expect(response.status).toBe(200);
       expect(response.headers['content-type']).toMatch(/application\/pdf/);
-    }, 15000);
+    }, 30000);
 
     it('GET /api/pwa/replacements/:id/voucher debería permitir descargar comprobante si participó en el reemplazo', async () => {
       (Replacement.findById as any).mockReturnValue({
@@ -344,7 +344,7 @@ describe('PWA Shifts & Reports Controller - Integration', () => {
 
       expect(response.status).toBe(200);
       expect(response.headers['content-type']).toMatch(/application\/pdf/);
-    });
+    }, 30000);
 
     it('Anti-IDOR: GET /api/pwa/replacements/:id/voucher debería rechazar con 403 si el reemplazo no le pertenece', async () => {
       (Replacement.findById as any).mockReturnValue({

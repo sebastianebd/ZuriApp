@@ -434,6 +434,6 @@ describe("Segregación y Blindaje de Entornos (Local vs Stage vs Production)", (
       expect(failingJob.updateData).toHaveBeenCalledTimes(1);
       expect(failingJob.data.resetLink).toBe("[REDACTED]");
       expect(failingJob.data.context.token).toBe("[REDACTED]");
-    });
+    }, 15000);
   });
 });

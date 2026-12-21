@@ -6,6 +6,7 @@ import {
   afterAll,
   afterEach,
 } from "vitest";
+import mongoose from "mongoose";
 import { connect, closeDatabase, clearDatabase } from "../db-helper";
 import {
   generateIndividualExcelReport,
@@ -20,6 +21,7 @@ import { TurnSigla } from "../../models/turn-sigla.model";
 import { TurnAssignmentModel } from "../../models/turn-assignment.model";
 import Replacement from "../../models/replacement.model";
 import Period from "../../models/period.model";
+import ReportSnapshot from "../../models/report-snapshot.model";
 
 describe("Excel Report Service", () => {
   beforeAll(async () => {
@@ -181,5 +183,221 @@ describe("Excel Report Service", () => {
     expect(honorarioRow?.nombre).toBe("Camila");
     expect(honorarioRow?.apellido).toBe("Honorario");
     expect(honorarioRow?.hours).toBe(12);
+  });
+
+  it("generateServiceExcelReport lanza 404 si el servicio no existe o no tiene registros en el período", async () => {
+    const fakeServiceId = new mongoose.Types.ObjectId().toString();
+    const period = await Period.create({ month: 6, year: 2026, status: "OPEN" });
+
+    await expect(
+      generateServiceExcelReport({ month: 6, year: 2026, serviceId: fakeServiceId, period }),
+    ).rejects.toThrow("Servicio no encontrado");
+
+    const emptyService = await Service.create({
+      nombre: "Dermatología",
+      codigo: "DER-01",
+      activo: true,
+    });
+
+    await expect(
+      generateServiceExcelReport({
+        month: 6,
+        year: 2026,
+        serviceId: emptyService._id.toString(),
+        period,
+      }),
+    ).rejects.toThrow("No se encontraron registros");
+  });
+
+  it("generateServiceExcelReport en período abierto incluye advertencia PARCIAL y genera snapshot en período cerrado reutilizable", async () => {
+    const role = await Role.create({
+      name: "Enfermera",
+      code: "ENF",
+      level: 2,
+      hasSystemAccess: true,
+      permissions: [],
+    });
+    const position = await Position.create({
+      name: "Enfermero",
+      position_code: "ENF-02",
+      estamento: "PROFESIONAL",
+    });
+    const service = await Service.create({
+      nombre: "UCI",
+      codigo: "UCI-01",
+      email: "uci@hospital.cl",
+      activo: true,
+    });
+    const turnType = await TurnType.create({
+      nombre: "Noche",
+      secuencia: [
+        { dia: 1, turno_entrada: "20:00", turno_salida: "08:00", es_libre: false, sigla: "N" },
+        { dia: 2, turno_entrada: null, turno_salida: null, es_libre: true, sigla: "X" },
+      ],
+    });
+    await TurnSigla.create({
+      sigla: "N",
+      nombre: "Noche",
+      turno_entrada: "20:00",
+      turno_salida: "08:00",
+      color: "#111111",
+      es_libre: false,
+    });
+    const staff = await Staff.create({
+      firstName: "Diego",
+      lastName: "Valdés",
+      rut: "33.333.333-3",
+      email: "diego@hospital.cl",
+      phone: "+56933333333",
+      address: "Calle 3",
+      city: "Osorno",
+      birthDate: new Date("1988-03-03"),
+      roleId: role._id,
+      positionId: position._id,
+      contractType: "PLANTA",
+    });
+    await TurnAssignmentModel.create({
+      staffId: staff._id,
+      service: service._id,
+      turn_type: turnType._id,
+      start_date: new Date("2026-07-01T00:00:00.000Z"),
+      end_date: new Date("2026-07-31T00:00:00.000Z"),
+    });
+
+    const openPeriod = await Period.create({ month: 7, year: 2026, status: "OPEN" });
+    const openWb = await generateServiceExcelReport({
+      month: 7,
+      year: 2026,
+      serviceId: service._id.toString(),
+      period: openPeriod,
+    });
+    const openSheet = openWb.worksheets[0];
+    expect(String(openSheet.getRow(1).getCell(10).value)).toContain("PARCIAL");
+    const openValues: string[] = [];
+    openSheet.eachRow((row) => openValues.push(String(row.getCell(1).value ?? "")));
+    expect(openValues.some((v) => v.includes("período en curso"))).toBe(true);
+
+    // Período cerrado: crea snapshot y luego lo reutiliza
+    const closedPeriod = await Period.create({ month: 8, year: 2026, status: "CLOSED" });
+    await TurnAssignmentModel.create({
+      staffId: staff._id,
+      service: service._id,
+      turn_type: turnType._id,
+      start_date: new Date("2026-08-01T00:00:00.000Z"),
+      end_date: new Date("2026-08-31T00:00:00.000Z"),
+    });
+    await generateServiceExcelReport({
+      month: 8,
+      year: 2026,
+      serviceId: service._id.toString(),
+      period: closedPeriod,
+    });
+    const snapCount = await ReportSnapshot.countDocuments({ period_id: closedPeriod._id });
+    expect(snapCount).toBe(1);
+
+    const reusedWb = await generateServiceExcelReport({
+      month: 8,
+      year: 2026,
+      serviceId: service._id.toString(),
+      period: closedPeriod,
+    });
+    expect(String(reusedWb.worksheets[0].getRow(1).getCell(10).value)).toContain(
+      "CARTOLA DE SERVICIOS",
+    );
+  });
+
+  it("generateIndividualExcelReport genera cartola parcial y cerrada (creando y reutilizando snapshot)", async () => {
+    const role = await Role.create({
+      name: "TENS",
+      code: "TENS_R",
+      level: 1,
+      hasSystemAccess: false,
+      permissions: [],
+    });
+    const position = await Position.create({
+      name: "TENS",
+      position_code: "TENS-09",
+      estamento: "TECNICO",
+    });
+    const service = await Service.create({
+      nombre: "Pediatría",
+      codigo: "PED-01",
+      activo: true,
+    });
+    const turnType = await TurnType.create({
+      nombre: "Mixto",
+      secuencia: [
+        { dia: 1, turno_entrada: "20:00", turno_salida: "08:00", es_libre: false, sigla: "N" },
+        { dia: 2, turno_entrada: null, turno_salida: null, es_libre: true, sigla: "X" },
+      ],
+    });
+    await TurnSigla.create({
+      sigla: "N",
+      nombre: "Noche",
+      turno_entrada: "20:00",
+      turno_salida: "08:00",
+      color: "#222222",
+      es_libre: false,
+    });
+    const staff = await Staff.create({
+      firstName: "Elena",
+      lastName: "Rojas",
+      rut: "44.444.444-4",
+      email: "elena@hospital.cl",
+      phone: "+56944444444",
+      address: "Calle 4",
+      city: "Osorno",
+      birthDate: new Date("1991-04-04"),
+      roleId: role._id,
+      positionId: position._id,
+      contractType: "PLANTA",
+    });
+    await TurnAssignmentModel.create({
+      staffId: staff._id,
+      service: service._id,
+      turn_type: turnType._id,
+      start_date: new Date("2026-09-01T00:00:00.000Z"),
+      end_date: new Date("2026-09-30T00:00:00.000Z"),
+    });
+
+    const openPeriod = await Period.create({ month: 9, year: 2026, status: "OPEN" });
+    const openWb = await generateIndividualExcelReport(9, 2026, staff._id.toString(), openPeriod);
+    const openSheet = openWb.worksheets[0];
+    expect(String(openSheet.getRow(1).getCell(7).value)).toContain("CARTOLA PARCIAL DE TURNOS");
+    expect(String(openSheet.getCell("B3").value)).toContain("Elena");
+
+    const openValues: string[] = [];
+    openSheet.eachRow((row) => openValues.push(String(row.getCell(1).value ?? "")));
+    expect(openValues.some((v) => v.includes("período en curso"))).toBe(true);
+
+    const closedPeriod = await Period.create({ month: 9, year: 2027, status: "CLOSED" });
+    await TurnAssignmentModel.create({
+      staffId: staff._id,
+      service: service._id,
+      turn_type: turnType._id,
+      start_date: new Date("2027-09-01T00:00:00.000Z"),
+      end_date: new Date("2027-09-30T00:00:00.000Z"),
+    });
+    const closedWb1 = await generateIndividualExcelReport(
+      9,
+      2027,
+      staff._id.toString(),
+      closedPeriod,
+    );
+    expect(String(closedWb1.worksheets[0].getRow(1).getCell(7).value)).toContain(
+      "CARTOLA DE TURNOS",
+    );
+    expect(
+      await ReportSnapshot.countDocuments({ staffId: staff._id, period_id: closedPeriod._id }),
+    ).toBe(1);
+
+    // Reutiliza snapshot existente
+    const closedWb2 = await generateIndividualExcelReport(
+      9,
+      2027,
+      staff._id.toString(),
+      closedPeriod,
+    );
+    expect(closedWb2.worksheets[0].getCell("B3").value).toBeTruthy();
   });
 });
